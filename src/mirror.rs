@@ -176,8 +176,8 @@ pub struct MirrorWriter {
     connection: Connection,
     ownership: Ownership,
     project: ProjectId,
-    /// An attempt that `step` gave up on but could not clear from the database.
-    /// Nobody holds its request, so the next one may replace it.
+    /// The attempt `step` last started. No caller holds its request, so if it is
+    /// still active, the next request or bootstrap may replace it.
     unreleased: Option<String>,
 }
 
@@ -312,14 +312,16 @@ impl MirrorWriter {
 
     /// Performs one request against `source` and accepts its response.
     ///
-    /// A failed request is released, so the next step starts a new one. If the
-    /// release cannot be written either, the next request or bootstrap completes it.
+    /// If the page is not applied, even because `source` panics, the next request
+    /// or bootstrap replaces this one.
     pub fn step<S: SyncSource>(
         &mut self,
         source: &mut S,
         limit: PageSize,
     ) -> Result<Acceptance, StepError<S::Error>> {
         let pending = self.begin_request(limit).map_err(StepError::Mirror)?;
+        // Before calling the source, which may panic.
+        self.unreleased = Some(pending.attempt.clone());
         let response = match pending.request() {
             SourceRequest::Scan { cursor } => source
                 .scan(&self.project, cursor.as_ref(), limit)
@@ -328,14 +330,8 @@ impl MirrorWriter {
                 .poll(&self.project, checkpoint, limit)
                 .map(SourcePage::Poll),
         };
-        let result = response
-            .map_err(StepError::Source)
-            .and_then(|page| self.accept(&pending, page).map_err(StepError::Mirror));
-        // The first failure is the useful one, so a second is only remembered.
-        if result.is_err() && self.abandon(&pending).is_err() {
-            self.unreleased = Some(pending.attempt);
-        }
-        result
+        let page = response.map_err(StepError::Source)?;
+        self.accept(&pending, page).map_err(StepError::Mirror)
     }
 }
 
@@ -662,7 +658,8 @@ impl From<rusqlite::Error> for MirrorError {
         match error {
             rusqlite::Error::FromSqlConversionFailure(..)
             | rusqlite::Error::IntegralValueOutOfRange(..)
-            | rusqlite::Error::InvalidColumnType(..) => Self::Corrupt("undecodable stored value"),
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::Utf8Error(..) => Self::Corrupt("undecodable stored value"),
             error => match error.sqlite_error_code() {
                 Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
                     Self::Corrupt("damaged database file")
