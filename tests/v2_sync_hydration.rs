@@ -137,6 +137,7 @@ fn trace(event: TraceEvent<'_>) {
             Some("begin") => "begin",
             Some("commit") => "commit",
             Some("rollback") => "rollback",
+            _ if sql.contains("from journal_metadata") => "metadata",
             _ if sql.contains("from change_journal") => "select",
             _ if sql.split_whitespace().any(|word| word == "items") => "hydrate",
             _ => return,
@@ -165,7 +166,7 @@ fn one_batch_returns_complete_current_upserts_and_explicit_clears() {
     db.trace_v2(TraceEventCodes::empty(), None);
     let events = TRACE.take();
     assert!(
-        events.starts_with(&["begin", "select", "hydrate", "commit"]),
+        events.starts_with(&["begin", "metadata", "select", "hydrate", "commit"]),
         "{events:?}"
     );
     assert_eq!(events.iter().filter(|&&e| e == "hydrate").count(), 1);

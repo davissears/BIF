@@ -84,6 +84,23 @@ fn live_scan_resumes_after_restart_and_replay_covers_both_sides_and_edits() {
 }
 
 #[test]
+fn every_page_reads_start_then_rows_in_one_snapshot() {
+    let (_fixture, db, p) = store();
+    let limit = PageSize::new(1).unwrap();
+    let (first, _) = page(&db, &p, None, 1, MAXIMUM_RESPONSE_BYTES);
+    let traces = [None, first["next_cursor"].as_str()].map(|cursor| {
+        TRACE.take();
+        db.trace_v2(TraceEventCodes::all(), Some(trace));
+        let batch = scan_sync_page(&db, &authorization(), &p, cursor, limit);
+        db.trace_v2(TraceEventCodes::empty(), None);
+        batch.unwrap();
+        TRACE.take()
+    });
+    assert!(first["next_cursor"].is_string());
+    assert_eq!(traces, [["begin", "metadata", "hydrate", "commit"]; 2]);
+}
+
+#[test]
 fn scan_rechecks_authorization_identity_availability_and_coverage() {
     let (fixture, db, p) = store();
     let limit = PageSize::new(1).unwrap();

@@ -74,13 +74,15 @@ candidate on a disposable copy first. A normal open upgrades schema 4 by
 adding migration 5 (`sync_scan`) and the partial index `idx_items_sync_scan`
 on `items(project_id, requester, sequence) WHERE sequence > 0`. Every item
 satisfies that predicate, so the index covers the whole table. SQLite uses it
-only for a query that states the predicate, which only the sync scan does;
-ordinary reads keep their schema 4 indexes. The scan names the index
-explicitly and fails if it is missing. Allow disk space and time to build the
-index. Compare the original migration rows, store ID, generation, F, H,
-activation flags, items and retained journal before and after opening. They
-must remain unchanged. Verify the index column order and predicate, and repeat
-the open.
+only for a query that states the predicate, which only the sync scan does, so
+ordinary reads still choose among their schema 4 indexes. BIF never runs
+`ANALYZE`; an operator who has run it on the store should run it again after
+upgrading, because statistics from before the upgrade can make SQLite choose a
+slower index for ordinary reads. The scan names the index explicitly and fails
+if it is missing. Allow disk space and time to build the index. Compare the
+original migration rows, store ID, generation, F, H, activation flags, items
+and retained journal before and after opening. They must remain unchanged.
+Verify the index column order and predicate, and repeat the open.
 
 This candidate requires schema 5 for offline backup, restore, activation and
 pruning. Maintenance never upgrades a store. Keep the schema-4 backup for
