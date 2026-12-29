@@ -93,12 +93,12 @@ fn activation_rejects_invalid_prerequisites_even_on_enabled_retry_without_repair
     use bif::storage::journal::Generation;
     for enabled in [false, true] {
         for damage in [
-            "DELETE FROM schema_migrations WHERE version = 4",
+            "DELETE FROM schema_migrations WHERE version = 5",
             "DELETE FROM schema_migrations WHERE version = 2",
-            "UPDATE schema_migrations SET version = 5 WHERE version = 4",
-            "UPDATE schema_migrations SET checksum = 'bad' WHERE version = 4",
-            "UPDATE schema_migrations SET name = 'bad' WHERE version = 4",
-            "UPDATE schema_migrations SET applied_at = '' WHERE version = 4",
+            "UPDATE schema_migrations SET version = 6 WHERE version = 5",
+            "UPDATE schema_migrations SET checksum = 'bad' WHERE version = 5",
+            "UPDATE schema_migrations SET name = 'bad' WHERE version = 5",
+            "UPDATE schema_migrations SET applied_at = '' WHERE version = 5",
             "DROP TRIGGER change_journal_reject_update",
             "CREATE TABLE extra (x)",
             "PRAGMA user_version = 9",
@@ -288,12 +288,12 @@ fn same_backup_restored_twice_preserves_everything_except_generation_and_activat
 #[test]
 fn invalid_backups_fail_before_preservation_and_leave_target_logically_unchanged() {
     for damage in [
-        "DELETE FROM schema_migrations WHERE version = 4",
+        "DELETE FROM schema_migrations WHERE version = 5",
         "DELETE FROM schema_migrations WHERE version = 2",
-        "UPDATE schema_migrations SET version = 5 WHERE version = 4",
-        "UPDATE schema_migrations SET checksum = 'bad' WHERE version = 4",
-        "UPDATE schema_migrations SET name = 'bad' WHERE version = 4",
-        "UPDATE schema_migrations SET applied_at = '' WHERE version = 4",
+        "UPDATE schema_migrations SET version = 6 WHERE version = 5",
+        "UPDATE schema_migrations SET checksum = 'bad' WHERE version = 5",
+        "UPDATE schema_migrations SET name = 'bad' WHERE version = 5",
+        "UPDATE schema_migrations SET applied_at = '' WHERE version = 5",
         "DROP TRIGGER change_journal_reject_update",
         "CREATE TABLE extra (x)",
         "DELETE FROM journal_metadata",

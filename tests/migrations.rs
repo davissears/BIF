@@ -86,7 +86,7 @@ fn repeat_startup_is_a_no_op_and_preserves_store_identity() {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(state, (4, store_id));
+    assert_eq!(state, (5, store_id));
     assert_eq!(durable_data(&connection), data);
     assert_eq!(
         rows(
@@ -138,7 +138,7 @@ fn newer_schema_version_is_rejected() {
     connection
         .execute(
             "INSERT INTO schema_migrations (version, name, checksum, applied_at)
-             VALUES (5, 'future', 'future-checksum', 'now')",
+             VALUES (6, 'future', 'future-checksum', 'now')",
             [],
         )
         .unwrap();
@@ -148,8 +148,8 @@ fn newer_schema_version_is_rejected() {
     assert!(matches!(
         error,
         MigrationError::NewerSchema {
-            found: 5,
-            supported: 4
+            found: 6,
+            supported: 5
         }
     ));
 }
@@ -284,7 +284,7 @@ fn schema_v2_upgrade_preserves_all_data_and_repeat_startup_is_unchanged() {
         rows(
             &connection,
             "SELECT type, name, tbl_name, sql FROM sqlite_schema
-             WHERE name NOT LIKE 'idx_items_read_%'
+             WHERE name NOT LIKE 'idx_items_read_%' AND name != 'idx_items_sync_scan'
               AND tbl_name NOT IN ('journal_metadata', 'change_journal', 'sqlite_sequence')
              ORDER BY name",
         ),
@@ -328,7 +328,7 @@ fn every_registered_checksum_is_pinned_and_v3_tampering_is_rejected() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(history.len(), 4);
+    assert_eq!(history.len(), 5);
     assert_eq!(
         history[0],
         (
@@ -358,6 +358,14 @@ fn every_registered_checksum_is_pinned_and_v3_tampering_is_rejected() {
             4,
             "change_journal".into(),
             "4c8b26c35e9fbdadbd71ca8176f31e5df0c464860d31689435e23bfc334b73b2".into()
+        )
+    );
+    assert_eq!(
+        history[4],
+        (
+            5,
+            "sync_scan".into(),
+            "ba5b335e531cb03677fdc3553ae5b31776da927f46d374b7063c7c5194bfb9c1".into()
         )
     );
     connection
@@ -604,4 +612,63 @@ fn journal_checksum_tampering_is_rejected_without_repair() {
     );
     drop(connection);
     assert!(open(&path).is_err());
+}
+
+#[test]
+fn populated_v4_upgrade_adds_scan_index_without_resetting_active_store() {
+    let (_directory, path) = temporary_database();
+    let db = Connection::open(&path).unwrap();
+    schema_v2(&db);
+    db.execute_batch(include_str!(
+        "../migrations/0003_projection_read_indexes.sql"
+    ))
+    .unwrap();
+    db.execute_batch(include_str!("../migrations/0004_change_journal.sql"))
+        .unwrap();
+    db.execute_batch("INSERT INTO schema_migrations VALUES
+        (3,'projection_read_indexes','18e0648e7f4beed109743b2de3a0dfb6bd733ca1fbce593b8a8da0eb9032d3d5','v3-time'),
+        (4,'change_journal','4c8b26c35e9fbdadbd71ca8176f31e5df0c464860d31689435e23bfc334b73b2','v4-time');
+        INSERT INTO journal_metadata VALUES(1,'17c4607f59e849e584627308cf9e1711',1,1,1,1);
+        INSERT INTO change_journal VALUES(2,'approve-op','ALICE:bif:001','bif',2);").unwrap();
+    let snapshot = |db: &Connection| {
+        let mut data = durable_data(db);
+        for sql in [
+            "SELECT * FROM schema_migrations WHERE version<=4 ORDER BY version",
+            "SELECT * FROM journal_metadata",
+            "SELECT * FROM change_journal",
+            "SELECT * FROM sqlite_sequence",
+            "SELECT * FROM sqlite_schema WHERE name!='idx_items_sync_scan' ORDER BY name",
+        ] {
+            data.push(rows(db, sql));
+        }
+        data
+    };
+    let before = snapshot(&db);
+    drop(db);
+    for _ in 0..2 {
+        let db = open(&path).unwrap();
+        assert_eq!(snapshot(&db), before);
+        assert_eq!(
+            db.query_row("SELECT max(version) FROM schema_migrations", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            5
+        );
+        let columns = db
+            .prepare("SELECT name FROM pragma_index_info('idx_items_sync_scan') ORDER BY seqno")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(columns, ["project_id", "requester", "sequence"]);
+        let sql: String = db
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='idx_items_sync_scan'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql.ends_with("WHERE sequence > 0"), "{sql}");
+    }
 }

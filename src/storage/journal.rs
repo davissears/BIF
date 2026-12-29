@@ -11,7 +11,7 @@ use rusqlite::{Connection, Transaction, params};
 
 use crate::application::{
     AuthorizationRequest, DecodedSyncCursor, InvalidCursor, InvalidCursorReason, PageSize,
-    SyncBatch, SyncInputError, SyncPrefix, prepare_sync_cursor,
+    SyncBatch, SyncInputError, SyncPrefix, SyncScan, prepare_scan_cursor, prepare_sync_cursor,
 };
 use crate::domain::ProjectId;
 
@@ -367,6 +367,63 @@ impl From<JournalError> for SyncCursorError {
     }
 }
 
+impl From<SyncInputError> for SyncCursorError {
+    fn from(error: SyncInputError) -> Self {
+        match error {
+            SyncInputError::Unauthorized => Self::Unauthorized,
+            SyncInputError::InvalidCursor(error) => Self::InvalidCursor(error),
+        }
+    }
+}
+
+impl From<super::ItemStorageError> for JournalError {
+    fn from(error: super::ItemStorageError) -> Self {
+        match error {
+            super::ItemStorageError::Sqlite(error) => Self::Sqlite(error),
+            super::ItemStorageError::InvalidPersistedData { .. } => Self::CorruptItem,
+        }
+    }
+}
+
+/// Each page reads live summaries. Replay from the first snapshot's H covers
+/// concurrent edits and inserts on either side of the immutable boundary.
+pub fn scan_sync_page(
+    connection: &Connection,
+    authorization: &AuthorizationRequest<'_>,
+    project: &ProjectId,
+    token: Option<&str>,
+    limit: PageSize,
+) -> Result<SyncScan, SyncCursorError> {
+    let cursor = prepare_scan_cursor(authorization, token)?;
+    let snapshot = JournalSnapshot::begin(connection)?;
+    let (start, after) = match cursor {
+        Some((cursor, id)) => (
+            snapshot.sync_window(project, cursor)?.covered_through,
+            Some(id),
+        ),
+        None => {
+            snapshot.require_sync(None)?;
+            (snapshot.metadata().high_water, None)
+        }
+    };
+    let page = super::projection_reads::scan_summaries(
+        &snapshot.snapshot,
+        project,
+        after.as_ref(),
+        limit.get(),
+    )
+    .map_err(JournalError::from)?;
+    let batch = SyncScan {
+        store_id: snapshot.store_id().to_owned(),
+        generation: snapshot.metadata().generation.as_str().to_owned(),
+        project: project.clone(),
+        start,
+        page,
+    };
+    snapshot.finish()?;
+    Ok(batch)
+}
+
 /// Global coverage validated for one read snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyncWindow {
@@ -393,10 +450,7 @@ fn begin_sync_window<'a>(
     project: &ProjectId,
     token: &str,
 ) -> Result<(JournalSnapshot<'a>, SyncWindow), SyncCursorError> {
-    let cursor = prepare_sync_cursor(authorization, token).map_err(|error| match error {
-        SyncInputError::Unauthorized => SyncCursorError::Unauthorized,
-        SyncInputError::InvalidCursor(error) => SyncCursorError::InvalidCursor(error),
-    })?;
+    let cursor = prepare_sync_cursor(authorization, token)?;
     let snapshot = JournalSnapshot::begin(connection)?;
     let window = snapshot.sync_window(project, cursor)?;
     Ok((snapshot, window))
@@ -520,10 +574,7 @@ pub fn hydrate_sync_window(
             .iter()
             .map(|change| change.item_id.as_str()),
     )
-    .map_err(|error| match error {
-        super::ItemStorageError::Sqlite(error) => JournalError::Sqlite(error),
-        super::ItemStorageError::InvalidPersistedData { .. } => JournalError::CorruptItem,
-    })?;
+    .map_err(JournalError::from)?;
     let mut summaries = Vec::with_capacity(current.len());
     let mut revisions = HashMap::new();
     let mut prefixes = Vec::with_capacity(selected.consumed.len());

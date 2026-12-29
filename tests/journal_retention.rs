@@ -162,7 +162,7 @@ fn invalid_retained_links_gaps_allocator_schema_and_metadata_are_not_repaired() 
         "UPDATE sqlite_sequence SET seq = 3 WHERE name = 'change_journal'",
         "UPDATE journal_metadata SET generation = 'bad'",
         "CREATE TABLE unsupported (value TEXT)",
-        "DELETE FROM schema_migrations WHERE version = 4",
+        "DELETE FROM schema_migrations WHERE version = 5",
     ] {
         let fixture = Fixture::new();
         let connection = storage::open(&fixture.store).unwrap();

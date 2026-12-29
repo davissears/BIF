@@ -137,6 +137,7 @@ fn trace(event: TraceEvent<'_>) {
             Some("begin") => "begin",
             Some("commit") => "commit",
             Some("rollback") => "rollback",
+            _ if sql.contains("from journal_metadata") => "metadata",
             _ if sql.contains("from change_journal") => "select",
             _ if sql.split_whitespace().any(|word| word == "items") => "hydrate",
             _ => return,
@@ -165,7 +166,7 @@ fn one_batch_returns_complete_current_upserts_and_explicit_clears() {
     db.trace_v2(TraceEventCodes::empty(), None);
     let events = TRACE.take();
     assert!(
-        events.starts_with(&["begin", "select", "hydrate", "commit"]),
+        events.starts_with(&["begin", "metadata", "select", "hydrate", "commit"]),
         "{events:?}"
     );
     assert_eq!(events.iter().filter(|&&e| e == "hydrate").count(), 1);
@@ -369,3 +370,6 @@ fn oversized_checkpoint_on_empty_poll_reports_exact_envelope_size_without_output
     assert_eq!(maximum_response_bytes, MAXIMUM_RESPONSE_BYTES);
     assert_eq!(minimum_required_bytes, bytes + 2 * delta);
 }
+
+#[path = "v2_sync_hydration/scan.rs"]
+mod scan;

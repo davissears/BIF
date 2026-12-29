@@ -64,6 +64,13 @@ const MIGRATIONS: &[Migration] = &[
         checksum: "4c8b26c35e9fbdadbd71ca8176f31e5df0c464860d31689435e23bfc334b73b2",
         initialize: Some(journal::initialize),
     },
+    Migration {
+        version: 5,
+        name: "sync_scan",
+        sql: include_str!("../migrations/0005_sync_scan.sql"),
+        checksum: "ba5b335e531cb03677fdc3553ae5b31776da927f46d374b7063c7c5194bfb9c1",
+        initialize: None,
+    },
 ];
 
 const CREATE_MIGRATION_TABLE: &str = "

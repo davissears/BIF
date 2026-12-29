@@ -631,6 +631,19 @@ const SUMMARY_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ScanBoundary<S> {
+    requester: S,
+    sequence: i64,
+}
+
+fn scan_boundary<'de, D: Deserializer<'de>, S: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<ScanBoundary<S>>, D::Error> {
+    object_only(d).map(Some)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SyncEnvelope<S = String> {
     cursor_version: u32,
     kind: S,
@@ -641,6 +654,12 @@ struct SyncEnvelope<S = String> {
     through: i64,
     #[serde(deserialize_with = "required_nullable")]
     high_water: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "scan_boundary",
+        skip_serializing_if = "Option::is_none"
+    )]
+    boundary: Option<ScanBoundary<S>>,
 }
 
 fn validate_sync_fields(
@@ -671,14 +690,32 @@ impl<'a> SyncCursorContext<'a> {
     }
 
     pub fn checkpoint(&self, through: i64) -> Result<String, CursorEncodeError> {
-        self.encode(through, None)
+        self.encode(through, None, None)
     }
 
     pub fn continuation(&self, through: i64, high_water: i64) -> Result<String, CursorEncodeError> {
-        self.encode(through, Some(high_water))
+        self.encode(through, Some(high_water), None)
     }
 
-    fn encode(&self, through: i64, high_water: Option<i64>) -> Result<String, CursorEncodeError> {
+    pub(crate) fn scan(&self, start: i64, after: &ItemId) -> Result<String, CursorEncodeError> {
+        self.encode(
+            start,
+            None,
+            Some(ScanBoundary {
+                requester: after.requester().as_str(),
+                sequence: i64::try_from(after.sequence()).map_err(|_| {
+                    CursorEncodeError::InvalidContext(InvalidCursor(InvalidCursorReason::Malformed))
+                })?,
+            }),
+        )
+    }
+
+    fn encode(
+        &self,
+        through: i64,
+        high_water: Option<i64>,
+        boundary: Option<ScanBoundary<&str>>,
+    ) -> Result<String, CursorEncodeError> {
         validate_sync_fields(self.store_id, through, high_water)
             .map_err(CursorEncodeError::InvalidContext)?;
         crate::storage::journal::Generation::parse(self.generation).map_err(|_| {
@@ -688,7 +725,8 @@ impl<'a> SyncCursorContext<'a> {
             SYNC_PREFIX,
             &SyncEnvelope {
                 cursor_version: CURSOR_VERSION,
-                kind: "sync",
+                kind: if boundary.is_some() { "scan" } else { "sync" },
+                boundary,
                 store_id: self.store_id,
                 generation: Some(self.generation),
                 project: self.project.as_str(),
@@ -711,6 +749,26 @@ pub(crate) struct DecodedSyncCursor {
 
 impl DecodedSyncCursor {
     pub(super) fn parse(token: &str) -> Result<Self, InvalidCursor> {
+        Self::decode(token, "sync").map(|(cursor, _)| cursor)
+    }
+
+    pub(super) fn parse_scan(token: &str) -> Result<(Self, ItemId), InvalidCursor> {
+        let (cursor, boundary) = Self::decode(token, "scan")?;
+        let malformed = InvalidCursor(InvalidCursorReason::Malformed);
+        let key = boundary.ok_or(malformed)?;
+        let requester = RequesterId::new(&key.requester).map_err(|_| malformed)?;
+        if requester.as_str() != key.requester || key.sequence <= 0 || cursor.high_water.is_some() {
+            return Err(malformed);
+        }
+        let id = ItemId::new(requester, cursor.project.clone(), key.sequence as u64)
+            .map_err(|_| malformed)?;
+        Ok((cursor, id))
+    }
+
+    fn decode(
+        token: &str,
+        kind: &str,
+    ) -> Result<(Self, Option<ScanBoundary<String>>), InvalidCursor> {
         use InvalidCursorReason::*;
         let envelope: SyncEnvelope = decode_envelope(token, SYNC_PREFIX)?;
         if envelope.cursor_version != CURSOR_VERSION
@@ -718,7 +776,7 @@ impl DecodedSyncCursor {
         {
             return Err(InvalidCursor(UnsupportedVersion));
         }
-        if envelope.kind != "sync" {
+        if envelope.kind != kind {
             return Err(InvalidCursor(WrongKind));
         }
         let generation = envelope
@@ -726,17 +784,23 @@ impl DecodedSyncCursor {
             .ok_or(InvalidCursor(GenerationMissing))?;
         let generation = crate::storage::journal::Generation::parse(&generation)
             .map_err(|_| InvalidCursor(Malformed))?;
+        if kind == "sync" && envelope.boundary.is_some() {
+            return Err(InvalidCursor(Malformed));
+        }
         let scope = ProjectId::new(&envelope.project).map_err(|_| InvalidCursor(Malformed))?;
         if scope.as_str() != envelope.project {
             return Err(InvalidCursor(Malformed));
         }
         validate_sync_fields(&envelope.store_id, envelope.through, envelope.high_water)?;
-        Ok(Self {
-            project: scope,
-            store_id: envelope.store_id,
-            generation,
-            through: envelope.through,
-            high_water: envelope.high_water,
-        })
+        Ok((
+            Self {
+                project: scope,
+                store_id: envelope.store_id,
+                generation,
+                through: envelope.through,
+                high_water: envelope.high_water,
+            },
+            envelope.boundary,
+        ))
     }
 }

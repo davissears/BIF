@@ -19,7 +19,7 @@ use serde::{
 use crate::{
     application::{
         ActorKind, CursorEncodeError, EventActor, EventExecution, ItemHistoryEvent, ItemProjection,
-        ProjectedItemRow, ReadPage, SyncBatch, SyncCursorContext,
+        ProjectedItemRow, ReadPage, SyncBatch, SyncCursorContext, SyncScan,
     },
     domain::{AssigneeId, EventType, EventValue, ItemId, Priority, Provenance, SourceHost, Status},
 };
@@ -420,7 +420,7 @@ pub fn write_item_page_candidates<
     {
         return Err(EncodeError::Read(ReadError::Internal));
     }
-    write_page(output, None, page, budget, cursor)
+    write_page(output, None, None, page, budget, cursor)
 }
 
 /// Write bounded complete history events; the caller binds cursors to this item.
@@ -447,7 +447,7 @@ pub fn write_history_page_candidates<
     budget: ResponseBudget,
     cursor: F,
 ) -> Result<ResponseStats, EncodeError> {
-    write_page(output, Some(item_id), page, budget, cursor)
+    write_page(output, Some(item_id), None, page, budget, cursor)
 }
 
 /// Error delivery is explicit: success writers never write an error themselves.
@@ -474,17 +474,49 @@ pub fn write_error<W: Write>(
     emit(output, &envelope, bytes, 0)
 }
 
+/// Include the original replay checkpoint in every candidate, even an empty page.
+pub fn write_sync_scan<W: Write>(
+    output: &mut W,
+    batch: &SyncScan,
+    budget: ResponseBudget,
+) -> Result<ResponseStats, EncodeError> {
+    let context = SyncCursorContext::new(&batch.store_id, &batch.generation, &batch.project);
+    let start = scan_cursor(context.checkpoint(batch.start)).map_err(EncodeError::Read)?;
+    write_page(output, None, Some(start), &batch.page, budget, |row| {
+        scan_cursor(context.scan(batch.start, &row.key.id))
+    })
+}
+
+fn scan_cursor(result: Result<String, CursorEncodeError>) -> Result<CursorCandidate, ReadError> {
+    match result {
+        Ok(token) => Ok(CursorCandidate::Token(token)),
+        Err(CursorEncodeError::TooLarge {
+            encoded_token_bytes,
+        }) => Ok(CursorCandidate::Oversized {
+            encoded_token_bytes,
+        }),
+        Err(_) => Err(ReadError::Internal),
+    }
+}
+
 /// Page shape is shared so counting and final serialization cannot drift.
 struct PageWire<'a, R> {
     item_id: Option<&'a ItemId>,
+    sync_start_cursor: Option<&'a str>,
     records: &'a [R],
     next_cursor: Option<&'a str>,
 }
 
 impl<R: WireRecord> Serialize for PageWire<'_, R> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut object =
-            serializer.serialize_struct("Page", if self.item_id.is_some() { 3 } else { 2 })?;
+        let mut object = serializer.serialize_struct(
+            "Page",
+            if self.item_id.is_some() || self.sync_start_cursor.is_some() {
+                3
+            } else {
+                2
+            },
+        )?;
         if let Some(id) = self.item_id {
             object.serialize_field("item_id", &DisplayWire(id))?;
             object.serialize_field("events", &RecordsWire(self.records))?;
@@ -492,6 +524,9 @@ impl<R: WireRecord> Serialize for PageWire<'_, R> {
             object.serialize_field("items", &RecordsWire(self.records))?;
         }
         object.serialize_field("next_cursor", &self.next_cursor)?;
+        if let Some(start) = self.sync_start_cursor {
+            object.serialize_field("sync_start_cursor", start)?;
+        }
         object.end()
     }
 }
@@ -499,6 +534,7 @@ impl<R: WireRecord> Serialize for PageWire<'_, R> {
 fn write_page<W: Write, R: WireRecord, F: FnMut(&R) -> Result<CursorCandidate, ReadError>>(
     output: &mut W,
     item_id: Option<&ItemId>,
+    start: Option<CursorCandidate>,
     page: &ReadPage<R>,
     budget: ResponseBudget,
     mut make_cursor: F,
@@ -506,12 +542,24 @@ fn write_page<W: Write, R: WireRecord, F: FnMut(&R) -> Result<CursorCandidate, R
     if page.records.len() > MAXIMUM_PAGE_RECORDS || (page.records.is_empty() && page.has_more) {
         return Err(EncodeError::Read(ReadError::Internal));
     }
+    // Reserve the JSON quotes for an oversized hex checkpoint and count its
+    // contents separately. Every prefix includes this same checkpoint.
+    let (sync_start_cursor, missing_bytes) = match &start {
+        None => (None, 0),
+        Some(CursorCandidate::Token(token)) => (Some(token.as_str()), 0),
+        Some(CursorCandidate::Oversized {
+            encoded_token_bytes,
+        }) => (Some(""), *encoded_token_bytes),
+    };
     let empty = success(PageWire::<R> {
         item_id,
+        sync_start_cursor,
         records: &[],
         next_cursor: None,
     });
-    let empty_bytes = encoded_len(&empty)?;
+    let empty_bytes = encoded_len(&empty)?
+        .checked_add(missing_bytes)
+        .ok_or(EncodeError::Read(ReadError::Internal))?;
     if page.records.is_empty() {
         ensure_envelope_fits(empty_bytes, budget)?;
         return emit(output, &empty, empty_bytes, 0);
@@ -582,6 +630,7 @@ fn write_page<W: Write, R: WireRecord, F: FnMut(&R) -> Result<CursorCandidate, R
         }
         let envelope = success(PageWire {
             item_id,
+            sync_start_cursor,
             records: &page.records[..index + 1],
             next_cursor: cursor_text,
         });
