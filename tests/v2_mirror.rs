@@ -20,8 +20,8 @@ use bif::{
     },
     limits::MAXIMUM_RESPONSE_BYTES,
     mirror::{
-        Acceptance, MirrorError, OpaqueToken, PollPage, Replacement, ScanPage, SourcePage,
-        StepError, SyncSource,
+        Acceptance, MirrorError, MirrorWriter, OpaqueToken, PollPage, Replacement, ScanPage,
+        SourcePage, StepError, SyncSource,
     },
     storage::{
         self,
@@ -741,6 +741,8 @@ struct ScriptedSource {
     mirror: PathBuf,
     pages: VecDeque<Result<SourcePage, &'static str>>,
     readable: bool,
+    /// SQL run during the next call, once the request is already persisted.
+    inject: Option<&'static str>,
 }
 
 impl ScriptedSource {
@@ -754,6 +756,9 @@ impl ScriptedSource {
             Ok(_) => assert!(self.readable),
             Err(MirrorError::BootstrapRequired) => assert!(!self.readable),
             Err(error) => panic!("{error:?}"),
+        }
+        if let Some(sql) = self.inject.take() {
+            other.execute_batch(sql).unwrap();
         }
         self.pages.pop_front().unwrap()
     }
@@ -802,6 +807,7 @@ fn source_runs_without_a_write_transaction() {
             Ok(SourcePage::Poll(poll("c1", "c2", vec![upsert(A, "b", 2)]))),
         ]),
         readable: false,
+        inject: None,
     };
     for expected in [Acceptance::Advanced, Acceptance::Published] {
         assert_eq!(writer.step(&mut source, limit(100)).unwrap(), expected);
@@ -828,6 +834,7 @@ fn step_releases_its_request_after_a_source_error_or_rejected_page() {
             Ok(SourcePage::Poll(poll("c1", "c2", vec![]))),
         ]),
         readable: true,
+        inject: None,
     };
     assert!(matches!(
         writer.step(&mut source, limit(100)),
@@ -844,6 +851,131 @@ fn step_releases_its_request_after_a_source_error_or_rejected_page() {
     assert_eq!(mirror.read(), before);
     let accepted = writer.step(&mut source, limit(100)).unwrap();
     assert_eq!(accepted, Acceptance::CaughtUp);
+}
+
+/// Fails every page and every release of a request, each with its own message.
+const BLOCK_WRITES: &str = "
+    CREATE TRIGGER block_page BEFORE UPDATE ON baselines
+      BEGIN SELECT RAISE(ABORT, 'page blocked'); END;
+    CREATE TRIGGER block_release BEFORE UPDATE ON mirror_state
+      BEGIN SELECT RAISE(ABORT, 'release blocked'); END;";
+const UNBLOCK_WRITES: &str = "DROP TRIGGER block_page; DROP TRIGGER block_release";
+
+/// A published mirror whose last step failed and could not release its request.
+/// Writes are still blocked, and `retry` is the source's next response.
+fn step_with_failed_cleanup(
+    response: Result<SourcePage, &'static str>,
+    retry: SourcePage,
+) -> (MirrorFile, MirrorWriter, ScriptedSource) {
+    let mirror = MirrorFile::new();
+    let mut writer = mirror.writer();
+    bootstrap(&mut writer, vec![item(A, "old", 1)], "c1");
+    let before = mirror.read();
+    let mut source = ScriptedSource {
+        mirror: mirror.path.clone(),
+        pages: VecDeque::from([response.clone(), Ok(retry)]),
+        readable: true,
+        inject: Some(BLOCK_WRITES),
+    };
+    let error = writer.step(&mut source, limit(100)).unwrap_err();
+    match response {
+        Err(reason) => assert!(
+            matches!(error, StepError::Source(actual) if actual == reason),
+            "{error:?}"
+        ),
+        Ok(_) => assert!(
+            matches!(&error, StepError::Mirror(MirrorError::Sqlite(cause))
+                if cause.to_string().contains("page blocked")),
+            "the first failure must be reported: {error:?}"
+        ),
+    }
+    assert_eq!(mirror.read(), before);
+    (mirror, writer, source)
+}
+
+fn blocked_responses() -> [Result<SourcePage, &'static str>; 2] {
+    let page = poll("c1", "c2", vec![upsert(A, "new", 2)]);
+    [Ok(SourcePage::Poll(page)), Err("offline")]
+}
+
+/// A request the caller holds must survive every refused operation.
+fn assert_caller_request_is_protected(writer: &mut MirrorWriter, source: &mut ScriptedSource) {
+    let pending = writer.begin_request(limit(100)).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            writer.step(source, limit(100)),
+            Err(StepError::Mirror(MirrorError::RequestActive))
+        ));
+        assert!(matches!(
+            writer.begin_bootstrap(),
+            Err(MirrorError::RequestActive)
+        ));
+    }
+    let page = SourcePage::Poll(poll("c2", "c3", vec![]));
+    let accepted = writer.accept(&pending, page).unwrap();
+    assert_eq!(accepted, Acceptance::CaughtUp);
+}
+
+#[test]
+fn step_recovers_after_a_failed_step_could_not_release_its_request() {
+    for response in blocked_responses() {
+        let retry = SourcePage::Poll(poll("c1", "c2", vec![upsert(A, "new", 2)]));
+        let (mirror, mut writer, mut source) = step_with_failed_cleanup(response, retry);
+        let before = mirror.read();
+        // Failed retries must not forget the request that still needs releasing.
+        for _ in 0..2 {
+            assert!(writer.step(&mut source, limit(100)).is_err());
+            assert_eq!(mirror.read(), before);
+        }
+        assert_eq!(source.pages.len(), 1);
+
+        execute(&mirror.path, UNBLOCK_WRITES);
+        let accepted = writer.step(&mut source, limit(100)).unwrap();
+        assert_eq!(accepted, Acceptance::CaughtUp);
+        assert!(source.pages.is_empty(), "the source was asked again");
+        let after = mirror.read();
+        assert_eq!(after.identity, before.identity);
+        assert_eq!(after.checkpoint, token("c2"));
+        assert_eq!(after.items, [item(A, "new", 2)]);
+        assert_caller_request_is_protected(&mut writer, &mut source);
+    }
+}
+
+#[test]
+fn begin_bootstrap_recovers_after_a_failed_step_could_not_release_its_request() {
+    for response in blocked_responses() {
+        let rebuilt = SourcePage::Scan(scan(vec![item(B, "rebuilt", 1)], None, "s2"));
+        let (mirror, mut writer, mut source) = step_with_failed_cleanup(response, rebuilt);
+        let before = mirror.read();
+        for _ in 0..2 {
+            assert!(writer.begin_bootstrap().is_err());
+            assert_eq!(mirror.read(), before);
+        }
+
+        execute(&mirror.path, UNBLOCK_WRITES);
+        writer.begin_bootstrap().unwrap();
+        assert_eq!(mirror.read(), before);
+        let accepted = writer.step(&mut source, limit(100)).unwrap();
+        assert_eq!(accepted, Acceptance::Advanced);
+        let accepted = deliver_poll(&mut writer, poll("s2", "c2", vec![])).unwrap();
+        assert_eq!(accepted, Acceptance::Published);
+        assert_eq!(mirror.read().items, [item(B, "rebuilt", 1)]);
+        assert_caller_request_is_protected(&mut writer, &mut source);
+    }
+}
+
+#[test]
+fn step_and_begin_bootstrap_leave_a_callers_request_active() {
+    let mirror = MirrorFile::new();
+    let mut writer = mirror.writer();
+    bootstrap(&mut writer, vec![], "c2");
+    let mut source = ScriptedSource {
+        mirror: mirror.path.clone(),
+        pages: VecDeque::new(),
+        readable: true,
+        inject: None,
+    };
+    assert_caller_request_is_protected(&mut writer, &mut source);
 }
 
 /// The real server storage calls and writers, consumed as wire JSON.
@@ -968,7 +1100,7 @@ fn ledger_source_matches_a_complete_database_read_after_quiescence() {
     let edit = request(&id(A), "edit-1", 1, compound());
     mutate(&mut source.ledger, edit, "edit-1", 4).unwrap();
     capture_davis(&mut source.ledger, "noise", "noise", "noise").unwrap();
-    let catch_up = |writer: &mut bif::mirror::MirrorWriter, source: &mut LedgerSource| {
+    let catch_up = |writer: &mut MirrorWriter, source: &mut LedgerSource| {
         // Bounded: a consumer that never finishes must fail rather than hang.
         (0..20)
             .map(|_| writer.step(source, limit(1)).unwrap())

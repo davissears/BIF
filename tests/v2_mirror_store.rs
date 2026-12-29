@@ -60,6 +60,15 @@ fn ledger_and_foreign_files_are_refused_untouched() {
         drop(connection);
         assert!(fs::metadata(wal(path)).unwrap().len() > 0);
     };
+    let short_ledger = |path: &Path| {
+        let live = tempfile::tempdir().unwrap();
+        let source = live.path().join("bif.sqlite");
+        let connection = storage::open(&source).unwrap();
+        connection
+            .execute_batch("CREATE TABLE extra (value TEXT)")
+            .unwrap();
+        interrupt_checkpoint(&source, connection, path);
+    };
     let foreign = |path: &Path| {
         execute(
             path,
@@ -69,9 +78,10 @@ fn ledger_and_foreign_files_are_refused_untouched() {
     let text = |path: &Path| fs::write(path, "not a database\n".repeat(100)).unwrap();
     let empty = |path: &Path| fs::write(path, "").unwrap();
     type Create<'a> = &'a dyn Fn(&Path);
-    let cases: [(&str, Create); 5] = [
+    let cases: [(&str, Create); 6] = [
         ("ledger", &ledger),
         ("crashed ledger", &crashed_ledger),
+        ("short ledger", &short_ledger),
         ("foreign", &foreign),
         ("text", &text),
         ("empty", &empty),
@@ -98,6 +108,59 @@ fn wal(path: &Path) -> std::path::PathBuf {
         "{}-wal",
         path.file_name().unwrap().to_str().unwrap()
     ))
+}
+
+/// Writes at `path` what a crash leaves after a checkpoint of `source` copied
+/// only page 1: a main file shorter than its own header says, and the whole WAL.
+/// `owner` is the only connection to `source`; closing it checkpoints fully.
+fn interrupt_checkpoint<T>(source: &Path, owner: T, path: &Path) {
+    fs::copy(source, path).unwrap();
+    fs::copy(wal(source), wal(path)).unwrap();
+    drop(owner);
+    assert!(!wal(source).exists(), "closing completes the checkpoint");
+    let complete = fs::read(source).unwrap();
+    let page_size = usize::from(u16::from_be_bytes([complete[16], complete[17]]));
+    let pages = u32::from_be_bytes(complete[28..32].try_into().unwrap()) as usize;
+    assert_eq!(complete.len(), pages * page_size);
+    let mut main = fs::read(path).unwrap();
+    assert!(main.len() < complete.len(), "the checkpoint grows the file");
+    main[..page_size].copy_from_slice(&complete[..page_size]);
+    fs::write(path, main).unwrap();
+}
+
+#[test]
+fn mirror_shortened_by_an_interrupted_checkpoint_opens_only_through_its_wal() {
+    let interrupted = || {
+        let live = MirrorFile::new();
+        let mut writer = live.writer();
+        let items = (1..=100)
+            .map(|sequence| item(&format!("ALICE:bif:{sequence:03}"), "kept", 1))
+            .collect();
+        bootstrap(&mut writer, items, "c1");
+        let expected = live.read();
+        assert_eq!(expected.items.len(), 100);
+        let mirror = MirrorFile::new();
+        interrupt_checkpoint(&live.path, writer, &mirror.path);
+        (mirror, expected)
+    };
+
+    // Separate copies, so that neither open can repair the file for the other.
+    let (mirror, expected) = interrupted();
+    assert_eq!(mirror.read(), expected);
+
+    let (mirror, expected) = interrupted();
+    let mut writer = mirror.writer();
+    assert_eq!(mirror.read(), expected);
+    let accepted = deliver_poll(&mut writer, poll("c1", "c2", vec![])).unwrap();
+    assert_eq!(accepted, Acceptance::CaughtUp);
+    drop(writer);
+    assert_eq!(mirror.read().items, expected.items);
+
+    let (mirror, _) = interrupted();
+    fs::remove_file(wal(&mirror.path)).unwrap();
+    for error in open_errors(&mirror.path) {
+        assert!(matches!(error, MirrorError::Corrupt(_)), "{error:?}");
+    }
 }
 
 #[test]
@@ -307,6 +370,42 @@ fn undecodable_rows_are_corrupt_not_served() {
     fs::write(&mirror.path, bytes).unwrap();
     let result = read(&mirror.path);
     assert!(matches!(result, Err(MirrorError::Corrupt(_))), "{result:?}");
+}
+
+#[test]
+fn missing_tables_are_corrupt_not_a_general_sqlite_error() {
+    let mut wrong = vec![];
+    for table in ["records", "baselines", "mirror_state"] {
+        let mut check = |call: &str, result: Result<(), MirrorError>| {
+            if !matches!(result, Err(MirrorError::Corrupt(_))) {
+                wrong.push(format!("{call} without {table}: {result:?}"));
+            }
+        };
+        let mirror = MirrorFile::new();
+        let mut writer = mirror.writer();
+        bootstrap(&mut writer, vec![item(A, "a", 1)], "c1");
+        let pending = writer.begin_request(limit(100)).unwrap();
+        // Without enforcement, dropping one table leaves the others alone.
+        execute(
+            &mirror.path,
+            &format!("PRAGMA foreign_keys = OFF; DROP TABLE {table}"),
+        );
+
+        check("read", read(&mirror.path).map(drop));
+        let page = SourcePage::Poll(poll("c1", "c2", vec![upsert(A, "b", 2)]));
+        check("accept", writer.accept(&pending, page).map(drop));
+        drop(writer);
+        // Opening may itself report the damage.
+        let reopen = || MirrorWriter::open(&mirror.path, &project());
+        let request = reopen().and_then(|mut writer| writer.begin_request(limit(100)));
+        check("begin_request", request.map(drop));
+        // A bootstrap does not touch `records`, so it may succeed without it.
+        if table != "records" {
+            let restarted = reopen().and_then(|mut writer| writer.begin_bootstrap());
+            check("begin_bootstrap", restarted);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]
