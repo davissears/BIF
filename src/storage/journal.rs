@@ -5,13 +5,13 @@
 //! offline maintenance; all supported writers must participate before enabling.
 //! The reusable availability guard is not scan/poll adapter enforcement.
 
-use std::{fmt, num::NonZeroU32};
+use std::{collections::HashMap, fmt, num::NonZeroU32};
 
 use rusqlite::{Connection, Transaction, params};
 
 use crate::application::{
-    AuthorizationRequest, DecodedSyncCursor, InvalidCursor, InvalidCursorReason, SyncInputError,
-    prepare_sync_cursor,
+    AuthorizationRequest, DecodedSyncCursor, InvalidCursor, InvalidCursorReason, PageSize,
+    SyncInputError, prepare_sync_cursor,
 };
 use crate::domain::ProjectId;
 
@@ -379,12 +379,161 @@ pub fn resolve_sync_cursor(
     project: &ProjectId,
     token: &str,
 ) -> Result<SyncWindow, SyncCursorError> {
+    let (snapshot, window) = begin_sync_window(connection, authorization, project, token)?;
+    snapshot.finish()?;
+    Ok(window)
+}
+
+/// Keep the validated snapshot open for selection and subsequent hydration.
+fn begin_sync_window<'a>(
+    connection: &'a Connection,
+    authorization: &AuthorizationRequest<'_>,
+    project: &ProjectId,
+    token: &str,
+) -> Result<(JournalSnapshot<'a>, SyncWindow), SyncCursorError> {
     let cursor = prepare_sync_cursor(authorization, token).map_err(|error| match error {
         SyncInputError::Unauthorized => SyncCursorError::Unauthorized,
         SyncInputError::InvalidCursor(error) => SyncCursorError::InvalidCursor(error),
     })?;
     let snapshot = JournalSnapshot::begin(connection)?;
     let window = snapshot.sync_window(project, cursor)?;
+    Ok((snapshot, window))
+}
+
+/// A bounded prefix and its last change per item in first-seen order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectedJournalWindow {
+    pub window: SyncWindow,
+    pub consumed: Vec<JournalChange>,
+    pub coalesced: Vec<JournalChange>,
+    pub through: i64,
+    pub complete: bool,
+}
+
+impl SelectedJournalWindow {
+    fn from_matches(window: SyncWindow, mut consumed: Vec<JournalChange>, limit: PageSize) -> Self {
+        let complete = consumed.len() <= limit.get();
+        consumed.truncate(limit.get());
+        let through = if complete {
+            window.high_water
+        } else {
+            consumed[limit.get() - 1].change_seq
+        };
+
+        let mut positions = HashMap::new();
+        let mut coalesced = Vec::new();
+        for change in &consumed {
+            let index = *positions
+                .entry(change.item_id.as_str())
+                .or_insert(coalesced.len());
+            if index == coalesced.len() {
+                coalesced.push(change.clone());
+            } else {
+                coalesced[index] = change.clone();
+            }
+        }
+        Self {
+            window,
+            consumed,
+            coalesced,
+            through,
+            complete,
+        }
+    }
+}
+
+/// Read at most one additional matching row to determine global coverage.
+pub fn select_sync_window(
+    connection: &Connection,
+    authorization: &AuthorizationRequest<'_>,
+    project: &ProjectId,
+    token: &str,
+    request_limit: PageSize,
+    journal_limit: PageSize,
+) -> Result<SelectedJournalWindow, SyncCursorError> {
+    let (snapshot, selected) = begin_selected_sync_window(
+        connection,
+        authorization,
+        project,
+        token,
+        request_limit,
+        journal_limit,
+    )?;
     snapshot.finish()?;
-    Ok(window)
+    Ok(selected)
+}
+
+/// Storage siblings can hydrate items on the same `&Connection` and read
+/// `snapshot.store_id()` before calling `snapshot.finish()` to keep all reads consistent.
+pub(super) fn begin_selected_sync_window<'a>(
+    connection: &'a Connection,
+    authorization: &AuthorizationRequest<'_>,
+    project: &ProjectId,
+    token: &str,
+    request_limit: PageSize,
+    journal_limit: PageSize,
+) -> Result<(JournalSnapshot<'a>, SelectedJournalWindow), SyncCursorError> {
+    let (snapshot, window) = begin_sync_window(connection, authorization, project, token)?;
+    let limit = std::cmp::min_by_key(request_limit, journal_limit, |size| size.get());
+    let matches = if window.covered_through == window.high_water {
+        Vec::new()
+    } else {
+        let with_sentinel = u32::try_from(limit.get() + 1)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .expect("page size is at most 100");
+        snapshot.select_range(
+            &snapshot.metadata().generation,
+            project,
+            window.covered_through,
+            window.high_water,
+            with_sentinel,
+        )?
+    };
+    let selected = SelectedJournalWindow::from_matches(window, matches, limit);
+    Ok((snapshot, selected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::PageSize;
+
+    #[test]
+    fn gapped_matches_advance_to_last_consumed_then_high_water() {
+        let change = |change_seq| JournalChange {
+            change_seq,
+            operation_id: format!("op-{change_seq}"),
+            item_id: format!("item-{change_seq}"),
+            project_id: "project".into(),
+            item_revision: 1,
+        };
+        let window = SyncWindow {
+            covered_through: 0,
+            high_water: 20,
+        };
+        let limit = PageSize::new(2).unwrap();
+        let first = SelectedJournalWindow::from_matches(
+            window,
+            vec![change(2), change(7), change(15)],
+            limit,
+        );
+        assert_eq!(first.consumed, [change(2), change(7)]);
+        assert_eq!(first.coalesced, first.consumed);
+        assert_eq!(first.through, 7);
+        assert!(!first.complete);
+
+        let last = SelectedJournalWindow::from_matches(
+            SyncWindow {
+                covered_through: first.through,
+                ..window
+            },
+            vec![change(15)],
+            limit,
+        );
+        assert_eq!(last.consumed, [change(15)]);
+        assert_eq!(last.coalesced, last.consumed);
+        assert_eq!(last.through, 20);
+        assert!(last.complete);
+    }
 }
