@@ -451,6 +451,28 @@ pub fn select_sync_window(
     request_limit: PageSize,
     journal_limit: PageSize,
 ) -> Result<SelectedJournalWindow, SyncCursorError> {
+    let (snapshot, selected) = begin_selected_sync_window(
+        connection,
+        authorization,
+        project,
+        token,
+        request_limit,
+        journal_limit,
+    )?;
+    snapshot.finish()?;
+    Ok(selected)
+}
+
+/// Storage siblings can hydrate items on the same `&Connection` and read
+/// `snapshot.store_id()` before calling `snapshot.finish()` to keep all reads consistent.
+pub(super) fn begin_selected_sync_window<'a>(
+    connection: &'a Connection,
+    authorization: &AuthorizationRequest<'_>,
+    project: &ProjectId,
+    token: &str,
+    request_limit: PageSize,
+    journal_limit: PageSize,
+) -> Result<(JournalSnapshot<'a>, SelectedJournalWindow), SyncCursorError> {
     let (snapshot, window) = begin_sync_window(connection, authorization, project, token)?;
     let limit = std::cmp::min_by_key(request_limit, journal_limit, |size| size.get());
     let matches = if window.covered_through == window.high_water {
@@ -469,8 +491,7 @@ pub fn select_sync_window(
         )?
     };
     let selected = SelectedJournalWindow::from_matches(window, matches, limit);
-    snapshot.finish()?;
-    Ok(selected)
+    Ok((snapshot, selected))
 }
 
 #[cfg(test)]
