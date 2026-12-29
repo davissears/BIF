@@ -9,6 +9,10 @@ use std::{fmt, num::NonZeroU32};
 
 use rusqlite::{Connection, Transaction, params};
 
+use crate::application::{
+    AuthorizationRequest, DecodedSyncCursor, InvalidCursor, InvalidCursorReason, SyncInputError,
+    prepare_sync_cursor,
+};
 use crate::domain::ProjectId;
 
 use super::ReadSnapshot;
@@ -236,17 +240,12 @@ impl<'connection> JournalSnapshot<'connection> {
         Ok(())
     }
 
-    /// Validate generation and F <= C <= H <= durable H before selecting (C,H].
-    /// F==C is valid; the floor remains global even for an empty project.
-    /// This returns raw bounded rows only: no coalescing, hydration, wire or cursors.
-    pub fn select_range(
+    fn validate_range(
         &self,
         generation: &Generation,
-        project: &ProjectId,
         covered_through: i64,
         high_water: i64,
-        limit: NonZeroU32,
-    ) -> Result<Vec<JournalChange>, JournalError> {
+    ) -> Result<(), JournalError> {
         if generation != &self.metadata.generation {
             return Err(JournalError::GenerationMismatch);
         }
@@ -259,6 +258,40 @@ impl<'connection> JournalSnapshot<'connection> {
         if covered_through < self.metadata.retention_floor {
             return Err(JournalError::ExpiredCoverage);
         }
+        Ok(())
+    }
+
+    fn sync_window(
+        &self,
+        project: &ProjectId,
+        cursor: DecodedSyncCursor,
+    ) -> Result<SyncWindow, SyncCursorError> {
+        self.require_sync(Some((&cursor.store_id, &cursor.generation)))?;
+        if &cursor.project != project {
+            return Err(SyncCursorError::InvalidCursor(InvalidCursor(
+                InvalidCursorReason::WrongQuery,
+            )));
+        }
+        let high_water = cursor.high_water.unwrap_or(self.metadata.high_water);
+        self.validate_range(&cursor.generation, cursor.through, high_water)?;
+        Ok(SyncWindow {
+            covered_through: cursor.through,
+            high_water,
+        })
+    }
+
+    /// Validate generation and F <= C <= H <= durable H before selecting (C,H].
+    /// F==C is valid; the floor remains global even for an empty project.
+    /// This returns raw bounded rows only: no coalescing, hydration, wire or cursors.
+    pub fn select_range(
+        &self,
+        generation: &Generation,
+        project: &ProjectId,
+        covered_through: i64,
+        high_water: i64,
+        limit: NonZeroU32,
+    ) -> Result<Vec<JournalChange>, JournalError> {
+        self.validate_range(generation, covered_through, high_water)?;
         Ok(self
             .snapshot
             .prepare_cached(JOURNAL_RANGE_SQL)?
@@ -286,4 +319,72 @@ impl<'connection> JournalSnapshot<'connection> {
     pub fn finish(self) -> Result<(), JournalError> {
         Ok(self.snapshot.commit()?)
     }
+}
+
+#[derive(Debug)]
+pub enum SyncCursorError {
+    Unauthorized,
+    InvalidCursor(InvalidCursor),
+    SyncDisabled,
+    Storage(JournalError),
+}
+
+impl fmt::Display for SyncCursorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unauthorized => f.write_str("unauthorized sync request"),
+            Self::InvalidCursor(error) => write!(f, "invalid sync cursor ({})", error.reason()),
+            Self::SyncDisabled => f.write_str("sync disabled"),
+            Self::Storage(_) => f.write_str("failed to read sync journal"),
+        }
+    }
+}
+
+impl std::error::Error for SyncCursorError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Storage(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<JournalError> for SyncCursorError {
+    fn from(error: JournalError) -> Self {
+        use InvalidCursorReason::*;
+        let reason = match error {
+            JournalError::StoreMismatch => WrongStore,
+            JournalError::GenerationMismatch => WrongGeneration,
+            JournalError::ExpiredCoverage => Expired,
+            // Parsing already checked nonnegative, ordered positions.
+            JournalError::InvalidCoverage => FuturePosition,
+            JournalError::SyncDisabled => return Self::SyncDisabled,
+            other => return Self::Storage(other),
+        };
+        Self::InvalidCursor(InvalidCursor(reason))
+    }
+}
+
+/// Global coverage validated for one read snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncWindow {
+    pub covered_through: i64,
+    pub high_water: i64,
+}
+
+/// Resolve coverage only. Row selection must share the snapshot used by sync_window.
+pub fn resolve_sync_cursor(
+    connection: &Connection,
+    authorization: &AuthorizationRequest<'_>,
+    project: &ProjectId,
+    token: &str,
+) -> Result<SyncWindow, SyncCursorError> {
+    let cursor = prepare_sync_cursor(authorization, token).map_err(|error| match error {
+        SyncInputError::Unauthorized => SyncCursorError::Unauthorized,
+        SyncInputError::InvalidCursor(error) => SyncCursorError::InvalidCursor(error),
+    })?;
+    let snapshot = JournalSnapshot::begin(connection)?;
+    let window = snapshot.sync_window(project, cursor)?;
+    snapshot.finish()?;
+    Ok(window)
 }

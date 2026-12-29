@@ -22,6 +22,9 @@ use super::{
 /// Maximum complete encoded token size, checked before decoding or allocation.
 pub use crate::limits::MAX_CURSOR_BYTES;
 const PREFIX: &str = "bifc1.";
+const SYNC_PREFIX: &str = "bifs1.";
+// Both codecs use the same bounded writer and payload budget.
+const _: () = assert!(SYNC_PREFIX.len() == PREFIX.len());
 const MAX_ENVELOPE_BYTES: usize = (MAX_CURSOR_BYTES - PREFIX.len()) / 2;
 const CURSOR_VERSION: u32 = 1;
 const ORDER_VERSION: u32 = 1;
@@ -38,6 +41,8 @@ pub enum InvalidCursorReason {
     WrongGeneration,
     WrongQuery,
     UnsupportedVersion,
+    Expired,
+    FuturePosition,
 }
 
 impl InvalidCursorReason {
@@ -50,6 +55,8 @@ impl InvalidCursorReason {
             Self::GenerationMissing => "generation_missing",
             Self::WrongGeneration => "wrong_generation",
             Self::WrongQuery => "wrong_query",
+            Self::Expired => "expired",
+            Self::FuturePosition => "future_position",
             Self::UnsupportedVersion => "unsupported_version",
         }
     }
@@ -57,7 +64,7 @@ impl InvalidCursorReason {
 
 /// Invalid continuation input always requires restarting without a cursor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct InvalidCursor(InvalidCursorReason);
+pub struct InvalidCursor(pub(crate) InvalidCursorReason);
 
 impl InvalidCursor {
     pub const fn code(self) -> &'static str {
@@ -170,21 +177,7 @@ impl DecodedCursor {
     /// Validate the bounded wire format and domain keys without expected context.
     pub fn parse(token: &str) -> Result<Self, InvalidCursor> {
         use InvalidCursorReason::*;
-        if token.len() > MAX_CURSOR_BYTES {
-            return Err(InvalidCursor(Oversized));
-        }
-        let hex = token.strip_prefix(PREFIX).ok_or(InvalidCursor(Malformed))?;
-        if hex.is_empty() || hex.len() % 2 != 0 {
-            return Err(InvalidCursor(Malformed));
-        }
-        let mut bytes = Vec::with_capacity(hex.len() / 2);
-        for pair in hex.as_bytes().chunks_exact(2) {
-            let high = hex_digit(pair[0]).ok_or(InvalidCursor(Malformed))?;
-            let low = hex_digit(pair[1]).ok_or(InvalidCursor(Malformed))?;
-            bytes.push(high * 16 + low);
-        }
-        let ObjectOnly(envelope): ObjectOnly<Envelope> =
-            serde_json::from_slice(&bytes).map_err(|_| InvalidCursor(Malformed))?;
+        let envelope: Envelope = decode_envelope(token, PREFIX)?;
         if envelope.cursor_version != CURSOR_VERSION
             || envelope.order_version != ORDER_VERSION
             || envelope.projection_schema_version != PROJECTION_SCHEMA_VERSION
@@ -404,25 +397,7 @@ impl CursorContext {
             projection_schema_version: PROJECTION_SCHEMA_VERSION,
             boundary,
         };
-        let mut writer = BoundedEnvelope {
-            bytes: Vec::new(),
-            total: 0,
-        };
-        serde_json::to_writer(&mut writer, &envelope).map_err(CursorEncodeError::Serialization)?;
-        let encoded_token_bytes = PREFIX.len() + writer.total * 2;
-        if encoded_token_bytes > MAX_CURSOR_BYTES {
-            return Err(CursorEncodeError::TooLarge {
-                encoded_token_bytes,
-            });
-        }
-        let mut token = String::with_capacity(encoded_token_bytes);
-        token.push_str(PREFIX);
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        for byte in writer.bytes {
-            token.push(HEX[(byte >> 4) as usize] as char);
-            token.push(HEX[(byte & 15) as usize] as char);
-        }
-        Ok(token)
+        encode_envelope(PREFIX, &envelope)
     }
 
     fn bind<'a>(&self, cursor: &'a DecodedCursor) -> Result<&'a DecodedBoundary, InvalidCursor> {
@@ -506,9 +481,9 @@ struct ItemBoundary<S = String> {
     priority: Option<WirePriority>,
 }
 
-fn required_nullable<'de, D: Deserializer<'de>>(
+fn required_nullable<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<WirePriority>, D::Error> {
+) -> Result<Option<T>, D::Error> {
     Option::deserialize(deserializer)
 }
 
@@ -597,5 +572,171 @@ impl io::Write for BoundedEnvelope {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+fn decode_envelope<T: de::DeserializeOwned>(token: &str, prefix: &str) -> Result<T, InvalidCursor> {
+    use InvalidCursorReason::*;
+    if token.len() > MAX_CURSOR_BYTES {
+        return Err(InvalidCursor(if prefix == SYNC_PREFIX {
+            Malformed
+        } else {
+            Oversized
+        }));
+    }
+    // Within the size bound, a known prefix selects the family before payload parsing.
+    if (prefix == SYNC_PREFIX && token.starts_with(PREFIX))
+        || (prefix == PREFIX && token.starts_with(SYNC_PREFIX))
+    {
+        return Err(InvalidCursor(WrongKind));
+    }
+    let hex = token.strip_prefix(prefix).ok_or(InvalidCursor(Malformed))?;
+    if hex.is_empty() || hex.len() % 2 != 0 {
+        return Err(InvalidCursor(Malformed));
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks_exact(2) {
+        let high = hex_digit(pair[0]).ok_or(InvalidCursor(Malformed))?;
+        let low = hex_digit(pair[1]).ok_or(InvalidCursor(Malformed))?;
+        bytes.push(high * 16 + low);
+    }
+    let ObjectOnly(envelope): ObjectOnly<T> =
+        serde_json::from_slice(&bytes).map_err(|_| InvalidCursor(Malformed))?;
+    Ok(envelope)
+}
+
+fn encode_envelope(prefix: &str, envelope: &impl Serialize) -> Result<String, CursorEncodeError> {
+    let mut writer = BoundedEnvelope {
+        bytes: Vec::new(),
+        total: 0,
+    };
+    serde_json::to_writer(&mut writer, envelope).map_err(CursorEncodeError::Serialization)?;
+    let encoded_token_bytes = prefix.len() + writer.total * 2;
+    if encoded_token_bytes > MAX_CURSOR_BYTES {
+        return Err(CursorEncodeError::TooLarge {
+            encoded_token_bytes,
+        });
+    }
+    let mut token = String::with_capacity(encoded_token_bytes);
+    token.push_str(prefix);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in writer.bytes {
+        token.push(HEX[(byte >> 4) as usize] as char);
+        token.push(HEX[(byte & 15) as usize] as char);
+    }
+    Ok(token)
+}
+
+const SUMMARY_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyncEnvelope<S = String> {
+    cursor_version: u32,
+    kind: S,
+    store_id: S,
+    generation: Option<S>,
+    project: S,
+    summary_schema_version: u32,
+    through: i64,
+    #[serde(deserialize_with = "required_nullable")]
+    high_water: Option<i64>,
+}
+
+fn validate_sync_fields(
+    store_id: &str,
+    through: i64,
+    high_water: Option<i64>,
+) -> Result<(), InvalidCursor> {
+    if store_id.is_empty() || through < 0 || high_water.is_some_and(|h| h <= through) {
+        return Err(InvalidCursor(InvalidCursorReason::Malformed));
+    }
+    Ok(())
+}
+
+/// Source and project scope for completed checkpoints and fixed-window continuations.
+pub struct SyncCursorContext<'a> {
+    store_id: &'a str,
+    generation: &'a str,
+    project: &'a ProjectId,
+}
+
+impl<'a> SyncCursorContext<'a> {
+    pub fn new(store_id: &'a str, generation: &'a str, project: &'a ProjectId) -> Self {
+        Self {
+            store_id,
+            generation,
+            project,
+        }
+    }
+
+    pub fn checkpoint(&self, through: i64) -> Result<String, CursorEncodeError> {
+        self.encode(through, None)
+    }
+
+    pub fn continuation(&self, through: i64, high_water: i64) -> Result<String, CursorEncodeError> {
+        self.encode(through, Some(high_water))
+    }
+
+    fn encode(&self, through: i64, high_water: Option<i64>) -> Result<String, CursorEncodeError> {
+        validate_sync_fields(self.store_id, through, high_water)
+            .map_err(CursorEncodeError::InvalidContext)?;
+        crate::storage::journal::Generation::parse(self.generation).map_err(|_| {
+            CursorEncodeError::InvalidContext(InvalidCursor(InvalidCursorReason::Malformed))
+        })?;
+        encode_envelope(
+            SYNC_PREFIX,
+            &SyncEnvelope {
+                cursor_version: CURSOR_VERSION,
+                kind: "sync",
+                store_id: self.store_id,
+                generation: Some(self.generation),
+                project: self.project.as_str(),
+                summary_schema_version: SUMMARY_SCHEMA_VERSION,
+                through,
+                high_water,
+            },
+        )
+    }
+}
+
+/// Structurally valid parameters awaiting source, project and coverage checks.
+pub(crate) struct DecodedSyncCursor {
+    pub project: ProjectId,
+    pub store_id: String,
+    pub generation: crate::storage::journal::Generation,
+    pub through: i64,
+    pub high_water: Option<i64>,
+}
+
+impl DecodedSyncCursor {
+    pub(super) fn parse(token: &str) -> Result<Self, InvalidCursor> {
+        use InvalidCursorReason::*;
+        let envelope: SyncEnvelope = decode_envelope(token, SYNC_PREFIX)?;
+        if envelope.cursor_version != CURSOR_VERSION
+            || envelope.summary_schema_version != SUMMARY_SCHEMA_VERSION
+        {
+            return Err(InvalidCursor(UnsupportedVersion));
+        }
+        if envelope.kind != "sync" {
+            return Err(InvalidCursor(WrongKind));
+        }
+        let generation = envelope
+            .generation
+            .ok_or(InvalidCursor(GenerationMissing))?;
+        let generation = crate::storage::journal::Generation::parse(&generation)
+            .map_err(|_| InvalidCursor(Malformed))?;
+        let scope = ProjectId::new(&envelope.project).map_err(|_| InvalidCursor(Malformed))?;
+        if scope.as_str() != envelope.project {
+            return Err(InvalidCursor(Malformed));
+        }
+        validate_sync_fields(&envelope.store_id, envelope.through, envelope.high_water)?;
+        Ok(Self {
+            project: scope,
+            store_id: envelope.store_id,
+            generation,
+            through: envelope.through,
+            high_water: envelope.high_water,
+        })
     }
 }

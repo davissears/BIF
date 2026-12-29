@@ -266,7 +266,7 @@ pub fn read_item_history_page<S: ItemHistoryPageStore>(
         })
 }
 
-fn authorize_read(request: &AuthorizationRequest<'_>) -> Result<(), Unauthorized> {
+pub(super) fn authorize_read(request: &AuthorizationRequest<'_>) -> Result<(), Unauthorized> {
     if request.command != Command::Read {
         return Err(Unauthorized);
     }

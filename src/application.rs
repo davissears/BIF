@@ -12,6 +12,7 @@ use crate::domain::{
 
 mod conditional_reads;
 mod cursors;
+pub(crate) use cursors::DecodedSyncCursor;
 mod projections;
 pub mod read_semantics;
 mod reads;
@@ -19,10 +20,24 @@ mod reads;
 pub use conditional_reads::*;
 pub use cursors::{
     CursorContext, CursorEncodeError, DecodedCursor, InvalidCursor, InvalidCursorReason,
-    MAX_CURSOR_BYTES,
+    MAX_CURSOR_BYTES, SyncCursorContext,
 };
 pub use projections::{ItemAudit, ItemSummary, ItemWork};
 pub use reads::*;
+
+pub(crate) enum SyncInputError {
+    Unauthorized,
+    InvalidCursor(InvalidCursor),
+}
+
+/// Authorize before interpreting untrusted cursor input or opening a snapshot.
+pub(crate) fn prepare_sync_cursor(
+    authorization: &AuthorizationRequest<'_>,
+    token: &str,
+) -> Result<DecodedSyncCursor, SyncInputError> {
+    reads::authorize_read(authorization).map_err(|_| SyncInputError::Unauthorized)?;
+    DecodedSyncCursor::parse(token).map_err(SyncInputError::InvalidCursor)
+}
 
 /// The principal requesting an operation.
 ///
