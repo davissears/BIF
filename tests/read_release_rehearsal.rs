@@ -236,7 +236,7 @@ fn online_backup_upgrade_and_separate_root_rollback_preserve_schema_two() {
     online_backup(&pristine, &candidate_path);
 
     let mut candidate = storage::open(&candidate_path).unwrap();
-    verify(&candidate, 4);
+    verify(&candidate, 5);
     assert_eq!(storage::read_store_identity(&candidate).unwrap(), identity);
     assert_eq!(durable_state(&candidate), before);
     // The current writer can replay the historical receipt after migration;
@@ -254,14 +254,14 @@ fn online_backup_upgrade_and_separate_root_rollback_preserve_schema_two() {
         rows(
             &candidate,
             "SELECT type, name, tbl_name, sql FROM sqlite_schema
-             WHERE name NOT LIKE 'idx_items_read_%'
+             WHERE name NOT LIKE 'idx_items_read_%' AND name != 'idx_items_sync_scan'
               AND tbl_name NOT IN ('journal_metadata', 'change_journal', 'sqlite_sequence')
              ORDER BY name"
         ),
         schema
     );
     write(&mut candidate, "candidate-only-key");
-    verify(&candidate, 4);
+    verify(&candidate, 5);
     assert_ne!(durable_state(&candidate), before);
     drop(candidate);
 

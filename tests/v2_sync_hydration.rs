@@ -369,3 +369,6 @@ fn oversized_checkpoint_on_empty_poll_reports_exact_envelope_size_without_output
     assert_eq!(maximum_response_bytes, MAXIMUM_RESPONSE_BYTES);
     assert_eq!(minimum_required_bytes, bytes + 2 * delta);
 }
+
+#[path = "v2_sync_hydration/scan.rs"]
+mod scan;
