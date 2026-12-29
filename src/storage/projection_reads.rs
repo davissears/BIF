@@ -295,8 +295,10 @@ fn page_query(request: &ItemProjectionPageRequest) -> Result<Query, ItemStorageE
                 .join(", ")
         ));
     }
+    // Unary plus keeps idx_items_sync_scan from seeking the project: that gives
+    // up the ordered idx_items_read_* walk and sorts the whole project per page.
     for (column, value) in [
-        ("i.project_id", filters.project().map(|id| id.as_str())),
+        ("+i.project_id", filters.project().map(|id| id.as_str())),
         ("i.requester", filters.requester().map(|id| id.as_str())),
         ("i.priority", filters.priority().map(super::priority)),
     ] {
@@ -716,7 +718,7 @@ fn legacy_page_query(
     let mut predicates = vec![predicate];
     for (column, value) in [
         (
-            "i.project_id",
+            "+i.project_id", // Preserve ordered index walks; see page_query.
             filters.project.as_ref().map(ToString::to_string),
         ),
         (
