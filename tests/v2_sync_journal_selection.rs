@@ -194,7 +194,7 @@ fn unrelated_tail_and_empty_window_complete_without_scanning_history() {
 #[test]
 fn outer_wal_snapshot_and_continuation_each_hold_high_water() {
     let fixture = Fixture::new();
-    let mut db = storage::open(&fixture.store).unwrap();
+    let db = storage::open(&fixture.store).unwrap();
     db.execute_batch("PRAGMA journal_mode=WAL").unwrap();
     let generation = JournalSnapshot::begin(&db)
         .unwrap()
