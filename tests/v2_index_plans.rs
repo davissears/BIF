@@ -314,57 +314,70 @@ fn dense_project_pages_stop_after_ordered_lookahead() {
     db.execute_batch("INSERT INTO projects VALUES ('bif','time'); WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < 10000)
         INSERT INTO items(item_id,requester,project_id,sequence,title,description,status,priority,revision,captured_at,updated_at)
         SELECT printf('ALICE:bif:%03d',x),'ALICE','bif',x,'Title','Description',CASE WHEN x%3=0 THEN 'ready' ELSE 'done' END,'P1',1,printf('%05d',x),'updated' FROM n;
+        -- A small project spread through the same requester's dense rows in both orderings.
+        INSERT INTO projects VALUES ('small','time');
+        INSERT INTO items(item_id,requester,project_id,sequence,title,description,status,priority,revision,captured_at,updated_at)
+        SELECT printf('ALICE:small:%03d',sequence),requester,'small',sequence,title,description,'ready','P1',1,printf('%05d.5',sequence * 333),updated_at FROM items WHERE sequence <= 30;
         INSERT INTO item_provenance SELECT item_id,'delta','thread','message','url','repo','rev','context' FROM items;
         INSERT INTO item_acceptance_criteria SELECT item_id,0,'Criterion' FROM items;").unwrap();
 
+    // Ordered reads of the dense project use under 2,000 steps, including
+    // hydration. Allow small tie sorts, but less than one step per project row.
+    // With a requester too, SQLite must seek both columns: walking the
+    // requester or an ordered index costs at least one step per dense row.
+    let scopes = [("bif", None, 10000), ("small", Some("alice"), 3000)];
     for analyzed in [false, true] {
         if analyzed {
             db.execute_batch("ANALYZE").unwrap();
         }
-        for (view, ordering, legacy) in [
-            (NamedView::All, ItemListOrdering::NewestFirst, false),
-            (NamedView::Ready, ItemListOrdering::Next, false),
-            (NamedView::Ready, ItemListOrdering::Next, true),
-        ] {
-            let mut request = ItemProjectionPageRequest {
-                view,
-                ordering,
-                configured_requester: RequesterId::new("alice").unwrap(),
-                filters: ItemListFilters {
-                    project: Some(ProjectId::new("bif").unwrap()),
-                    ..Default::default()
-                },
-                projection: ItemProjectionKind::Summary,
-                page: ReadPageRequest::new(10, None).unwrap(),
-            };
-            for offset in [0, 10] {
-                // SQLite retains VM counters across cached statement executions.
-                db.flush_prepared_statement_cache();
-                db.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(profile));
-                if legacy {
-                    let page = ItemRepository::new(&db)
-                        .select_item_page(
-                            view,
-                            &request.configured_requester,
-                            &request.filters,
-                            ordering,
-                            Pagination::new(request.page.limit, PageOffset::new(offset)),
-                        )
-                        .unwrap();
-                    assert_eq!(page.items.len(), 10);
-                } else {
-                    let page = ProjectionRepository::new(&db)
-                        .select_projection_page(&request)
-                        .unwrap();
-                    assert_eq!(page.records.len(), 10);
-                    request.page.after = Some(page.records.last().unwrap().key.clone());
-                }
-                db.trace_v2(TraceEventCodes::empty(), None);
-                // Ordered reads use under 2,000 steps here, including hydration.
-                // Allow small tie sorts, but less than one step per project row.
-                let steps = STEPS.take();
-                if !(1..10000).contains(&steps) {
-                    failures.push(format!("{ordering:?} legacy={legacy} offset={offset} analyzed={analyzed}: {steps} VM steps"));
+        for (project, requester, max_steps) in scopes {
+            for (view, ordering, legacy) in [
+                (NamedView::All, ItemListOrdering::NewestFirst, false),
+                (NamedView::Ready, ItemListOrdering::Next, false),
+                (NamedView::Ready, ItemListOrdering::Next, true),
+            ] {
+                let mut request = ItemProjectionPageRequest {
+                    view,
+                    ordering,
+                    configured_requester: RequesterId::new("alice").unwrap(),
+                    filters: ItemListFilters {
+                        project: Some(ProjectId::new(project).unwrap()),
+                        requester: requester.map(|id| RequesterId::new(id).unwrap()),
+                        ..Default::default()
+                    },
+                    projection: ItemProjectionKind::Summary,
+                    page: ReadPageRequest::new(10, None).unwrap(),
+                };
+                for offset in [0, 10] {
+                    // SQLite retains VM counters across cached statement executions.
+                    db.flush_prepared_statement_cache();
+                    db.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(profile));
+                    if legacy {
+                        let page = ItemRepository::new(&db)
+                            .select_item_page(
+                                view,
+                                &request.configured_requester,
+                                &request.filters,
+                                ordering,
+                                Pagination::new(request.page.limit, PageOffset::new(offset)),
+                            )
+                            .unwrap();
+                        assert_eq!(page.items.len(), 10);
+                    } else {
+                        let page = ProjectionRepository::new(&db)
+                            .select_projection_page(&request)
+                            .unwrap();
+                        assert_eq!(page.records.len(), 10);
+                        request.page.after = Some(page.records.last().unwrap().key.clone());
+                    }
+                    db.trace_v2(TraceEventCodes::empty(), None);
+                    let steps = STEPS.take();
+                    println!(
+                        "{project} {ordering:?} legacy={legacy} offset={offset} analyzed={analyzed}: {steps} VM steps"
+                    );
+                    if !(1..max_steps).contains(&steps) {
+                        failures.push(format!("{project} {ordering:?} legacy={legacy} offset={offset} analyzed={analyzed}: {steps} VM steps"));
+                    }
                 }
             }
         }
