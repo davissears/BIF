@@ -16,6 +16,8 @@ pub mod domain;
 pub mod expose;
 pub mod limits;
 pub mod mcp;
+#[cfg(unix)]
+pub mod mirror;
 pub mod read_session;
 pub mod rpc;
 pub mod rpc_mutation;

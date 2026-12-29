@@ -1434,7 +1434,7 @@ fn event_type(value: EventType) -> &'static str {
     }
 }
 
-fn status(value: Status) -> &'static str {
+pub(crate) fn status(value: Status) -> &'static str {
     match value {
         Status::Proposed => "proposed",
         Status::Ready => "ready",
@@ -1445,7 +1445,7 @@ fn status(value: Status) -> &'static str {
     }
 }
 
-fn priority(value: Priority) -> &'static str {
+pub(crate) fn priority(value: Priority) -> &'static str {
     match value {
         Priority::P0 => "P0",
         Priority::P1 => "P1",
@@ -1455,7 +1455,7 @@ fn priority(value: Priority) -> &'static str {
     }
 }
 
-fn parse_status(value: &str, item_id: &str) -> Result<Status, ItemStorageError> {
+pub(crate) fn parse_status(value: &str, item_id: &str) -> Result<Status, ItemStorageError> {
     match value {
         "proposed" => Ok(Status::Proposed),
         "ready" => Ok(Status::Ready),
@@ -1470,7 +1470,7 @@ fn parse_status(value: &str, item_id: &str) -> Result<Status, ItemStorageError> 
     }
 }
 
-fn parse_priority(value: &str, item_id: &str) -> Result<Priority, ItemStorageError> {
+pub(crate) fn parse_priority(value: &str, item_id: &str) -> Result<Priority, ItemStorageError> {
     match value {
         "P0" => Ok(Priority::P0),
         "P1" => Ok(Priority::P1),

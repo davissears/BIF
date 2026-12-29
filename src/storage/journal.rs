@@ -108,15 +108,22 @@ impl From<rusqlite::Error> for JournalError {
 /// OS-random 128-bit draws is assumed negligible, not mathematically impossible.
 /// SQLite randomblob is pseudo-random and is not used for this identity.
 pub(super) fn fresh_generation() -> Result<Generation, super::MigrationError> {
+    random_identity()
+        .map(Generation)
+        .map_err(super::MigrationError::GenerationRandomness)
+}
+
+/// An OS-random 128-bit identity as 32 lowercase hexadecimal digits.
+pub(crate) fn random_identity() -> Result<String, getrandom::Error> {
     let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes).map_err(super::MigrationError::GenerationRandomness)?;
-    let mut generation = String::with_capacity(32);
+    getrandom::fill(&mut bytes)?;
+    let mut identity = String::with_capacity(32);
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for byte in bytes {
-        generation.push(char::from(HEX[usize::from(byte >> 4)]));
-        generation.push(char::from(HEX[usize::from(byte & 15)]));
+        identity.push(char::from(HEX[usize::from(byte >> 4)]));
+        identity.push(char::from(HEX[usize::from(byte & 15)]));
     }
-    Ok(Generation(generation))
+    Ok(identity)
 }
 
 /// Migration-only initialization in the caller's schema transaction.

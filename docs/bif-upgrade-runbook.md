@@ -159,9 +159,9 @@ after publication can mean a complete restore committed but final verification
 failed; an error is not an assertion that no commit happened. After verified
 restore, restart **all** clients. Old page/history continuations fail as stale;
 old item validators must refetch, never falsely return `not_modified`.
-Later writes are preserved, **not reconciled or reapplied**. Cursor expiry and
-bootstrap scan pages exist in the library; CLI/MCP sync adapters, the mirror and
-reconciliation remain future work. This command activates neither synchronization
+Later writes are preserved, **not reconciled or reapplied**. Cursor expiry,
+bootstrap scan pages and the standalone mirror exist in the library; CLI/MCP
+sync adapters, typed mirror status and reconciliation remain future work. This command activates neither synchronization
 nor a sync cycle.
 
 Focused disposable tests cover WAL-only committed frames, pre-publication
@@ -182,9 +182,11 @@ F-P01 freezes the
 [preparation plan](bif-v2-migration-plan.md#before-phase-f--required-preparation).
 F-P02 supplies behavioral-model checks. F-P03 implements the explicit offline
 activation CLI/API and reusable storage read guard. V2-036 through V2-039
-add scoped cursors, poll hydration and live scan pages in the library. CLI/MCP
-sync adapters and the mirror remain future work. The contract below describes
-their required behavior. This procedure is for separately authorized
+add scoped cursors, poll hydration and live scan pages in the library. V2-040
+adds the standalone durable mirror (`bif::mirror`) as a library API. CLI/MCP
+sync adapters, typed mirror status and reconciliation remain future work. The
+contract below describes the required behavior of the whole, not only the
+implemented parts. This procedure is for separately authorized
 maintenance and disposable rehearsal, not release or live-store authorization.
 
 ### Source availability is not client completeness
@@ -338,6 +340,33 @@ with persisted state before changing data, checkpoint or health/status.
 An abandoned scan, old poll error or duplicate no-change callback must not alter a
 replacement baseline or falsely refresh its health, even if checkpoints match.
 Reacquiring ownership after interruption must invalidate the old request attempt.
+
+Operating the V2-040 mirror files:
+
+- The caller names the mirror path, and its directory must already exist. The
+  mirror refuses a file that is not a mirror, including a BIF ledger. It also
+  refuses symlinks, hard links and names ending in `-wal`, `-shm`, `-journal` or
+  `.lock`.
+- The database, SQLite sidecars and `<mirror>.lock` are created with mode `0600`.
+  A read-only reader never creates a mirror, but SQLite may create the `-wal` and
+  `-shm` sidecars of an existing one, so the reader needs a writable directory.
+- **Never delete, replace or hard-link `<mirror>.lock` or the database while a
+  writer may be running.** The lock file stays after the writer exits; it is empty
+  and the operating system releases the lock itself. A writer whose files were
+  replaced fails with an ownership error; close it and open a new one.
+- Keep the mirror on a **local filesystem**. Network filesystems may not honor
+  the lock or SQLite's shared memory. On macOS use **APFS**: creating a mirror
+  needs an exclusive rename, and a volume without one, such as exFAT, fails with
+  "Operation not supported" (code 45) and leaves no mirror behind.
+- A crash while creating a mirror can leave `.bif-mirror-*` files in its
+  directory. Once no writer is running, they can be deleted. On a Linux filesystem
+  without no-replace rename, such a file can be a second hard link to the finished
+  mirror, which then refuses to open; deleting the `.bif-mirror-*` name repairs it
+  without data loss.
+- A baseline with missing records or completeness needs a new bootstrap, which
+  keeps any intact published baseline readable until it is replaced. For a
+  corrupt or foreign file, stop the writer and all readers, move the database
+  and its sidecars aside together, then bootstrap a new mirror.
 
 Keep replacements in staging. Only after scan exhaustion and complete catch-up
 to a chosen finite `H`, atomically publish baseline identity, contents/reference,

@@ -22,6 +22,13 @@ Install [Rust through rustup](https://rustup.rs/) and a native C toolchain
 (SQLite is bundled and compiled during the build). The repository pins Rust
 1.94.0 in `rust-toolchain.toml`.
 
+BIF needs SQLite **3.51.3 or later**, which the locked `rusqlite` 0.39.0 bundles.
+SQLite 3.51.1 can hang forever when threads of one process open and close
+connections to the same database, as mirror readers do; 3.51.2 fixed that. SQLite
+3.51.3 also fixed a rare
+[WAL-reset bug](https://sqlite.org/wal.html#walresetbug) that can corrupt a
+database used by several connections.
+
 From this checkout:
 
 ```sh
