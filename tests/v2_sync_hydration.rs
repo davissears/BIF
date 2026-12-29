@@ -3,8 +3,8 @@ mod maintenance_support;
 
 use bif::{
     application::{
-        Actor, ActorKind, AuthorizationRequest, Command, Execution, ObservedExecution, PageSize,
-        SyncCursorContext,
+        Actor, ActorKind, AuthorizationRequest, Command, CursorEncodeError, Execution,
+        MAX_CURSOR_BYTES, ObservedExecution, PageSize, SyncCursorContext,
     },
     domain::ProjectId,
     storage::{
@@ -18,7 +18,7 @@ use rusqlite::{
     Connection, params,
     trace::{TraceEvent, TraceEventCodes},
 };
-use std::cell::Cell;
+use std::cell::RefCell;
 
 fn authorization() -> AuthorizationRequest<'static> {
     AuthorizationRequest {
@@ -129,13 +129,19 @@ fn poll(db: &Connection, p: &ProjectId, c: &str, n: usize, max: usize) -> (Value
     (r.clone(), stats.json_bytes)
 }
 
-thread_local! {static LOADS:Cell<usize>=const{Cell::new(0)};}
+thread_local! {static TRACE:RefCell<Vec<&'static str>>=const{RefCell::new(Vec::new())};}
 fn trace(event: TraceEvent<'_>) {
     if let TraceEvent::Profile(stmt, _) = event {
         let sql = stmt.sql().to_ascii_lowercase();
-        if sql.split_whitespace().any(|word| word == "items") {
-            LOADS.set(LOADS.get() + 1);
-        }
+        let event = match sql.split_whitespace().next() {
+            Some("begin") => "begin",
+            Some("commit") => "commit",
+            Some("rollback") => "rollback",
+            _ if sql.contains("from change_journal") => "select",
+            _ if sql.split_whitespace().any(|word| word == "items") => "hydrate",
+            _ => return,
+        };
+        TRACE.with_borrow_mut(|events| events.push(event));
     }
 }
 
@@ -153,11 +159,16 @@ fn one_batch_returns_complete_current_upserts_and_explicit_clears() {
     for id in [A, A, B] {
         revise(&db, id);
     }
-    LOADS.set(0);
+    TRACE.take();
     db.trace_v2(TraceEventCodes::all(), Some(trace));
     let (r, _) = poll(&db, &p, &c, 100, MAXIMUM_RESPONSE_BYTES);
     db.trace_v2(TraceEventCodes::empty(), None);
-    assert_eq!(LOADS.get(), 1);
+    let events = TRACE.take();
+    assert!(
+        events.starts_with(&["begin", "select", "hydrate", "commit"]),
+        "{events:?}"
+    );
+    assert_eq!(events.iter().filter(|&&e| e == "hydrate").count(), 1);
     assert_eq!(r["through"], 6);
     assert_eq!(r["high_water"], 6);
     assert_eq!(
@@ -299,4 +310,62 @@ fn missing_or_regressed_current_item_is_corruption() {
         ));
         assert!(db.is_autocommit());
     }
+}
+
+#[test]
+fn full_and_empty_windows_advance_over_trailing_other_project_changes() {
+    let (_fixture, db, p) = store();
+    db.execute_batch("INSERT INTO projects VALUES ('noise','time');
+        INSERT INTO items (item_id, requester, project_id, sequence, title, status, revision, captured_at, updated_at)
+        VALUES ('ALICE:noise:001','ALICE','noise',1,'Title','proposed',1,'time','time');").unwrap();
+    revise(&db, "ALICE:noise:001");
+    for (start, count) in [(0, 2), (2, 0)] {
+        let c = token(&db, &p, start, None);
+        let (r, _) = poll(&db, &p, &c, 2, MAXIMUM_RESPONSE_BYTES);
+        assert_eq!(r["replacements"].as_array().unwrap().len(), count);
+        assert_eq!(r["through"], 3);
+        assert_eq!(r["complete"], true);
+    }
+}
+
+#[test]
+fn oversized_checkpoint_on_empty_poll_reports_exact_envelope_size_without_output() {
+    let (_fixture, db, _) = store();
+    let short = ProjectId::new("x").unwrap();
+    let source = token(&db, &short, 0, Some(2));
+    let (r, bytes) = poll(&db, &short, &source, 1, MAXIMUM_RESPONSE_BYTES);
+    assert_eq!(r["replacements"], json!([]));
+    // The checkpoint replaces the one-digit high water with null.
+    assert!(r["next_cursor"].as_str().unwrap().len() > source.len());
+    let delta = MAX_CURSOR_BYTES - source.len();
+    // Each additional ASCII byte adds two hex digits to both cursors.
+    let name = "x".repeat(1 + delta / 2);
+    let project = ProjectId::new(&name).unwrap();
+    let cursor = token(&db, &project, 0, Some(2));
+    assert_eq!(cursor.len(), MAX_CURSOR_BYTES);
+    let snapshot = JournalSnapshot::begin(&db).unwrap();
+    let context = SyncCursorContext::new(
+        snapshot.store_id(),
+        snapshot.metadata().generation.as_str(),
+        &project,
+    );
+    assert!(
+        matches!(context.checkpoint(2), Err(CursorEncodeError::TooLarge { encoded_token_bytes }) if encoded_token_bytes == r["next_cursor"].as_str().unwrap().len() + delta)
+    );
+    snapshot.finish().unwrap();
+    let limit = PageSize::new(1).unwrap();
+    let batch =
+        hydrate_sync_window(&db, &authorization(), &project, &cursor, limit, limit).unwrap();
+    let mut out = vec![];
+    let err = write_sync_poll(&mut out, &batch, ResponseBudget::default()).unwrap_err();
+    assert!(out.is_empty());
+    let EncodeError::EnvelopeTooLarge {
+        maximum_response_bytes,
+        minimum_required_bytes,
+    } = err
+    else {
+        panic!("{err:?}")
+    };
+    assert_eq!(maximum_response_bytes, MAXIMUM_RESPONSE_BYTES);
+    assert_eq!(minimum_required_bytes, bytes + 2 * delta);
 }
