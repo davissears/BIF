@@ -514,7 +514,7 @@ pub fn hydrate_sync_window(
         journal_limit,
     )?;
     let mut current = super::projection_reads::sync_summaries(
-        connection,
+        &snapshot.snapshot,
         selected
             .coalesced
             .iter()
