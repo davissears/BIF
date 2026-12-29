@@ -199,6 +199,10 @@ fn symlink_hard_link_sidecar_name_and_orphan_sidecar_are_refused() {
         "bif.sqlite-shm",
         "bif.sqlite-journal",
         "mirror.lock",
+        "BIF.SQLITE-WAL",
+        "bif.sqlite-Shm",
+        "bif.sqlite-JOURNAL",
+        "MIRROR.LOCK",
     ] {
         assert_invalid(&empty.path().join(name));
     }
@@ -208,6 +212,26 @@ fn symlink_hard_link_sidecar_name_and_orphan_sidecar_are_refused() {
     let before = listing(empty.path());
     assert_invalid(&empty.path().join("absent.sqlite"));
     assert_eq!(listing(empty.path()), before);
+}
+
+#[test]
+fn lock_file_with_content_is_refused_untouched() {
+    let mirror = MirrorFile::new();
+    let lock = mirror.directory.path().join("mirror.sqlite.lock");
+    let assert_refused = || {
+        fs::write(&lock, "someone else's file").unwrap();
+        let before = listing(mirror.directory.path());
+        let result = MirrorWriter::open(&mirror.path, &project());
+        assert!(
+            matches!(result, Err(MirrorError::InvalidPath(_))),
+            "{result:?}"
+        );
+        assert_eq!(listing(mirror.directory.path()), before);
+    };
+    assert_refused();
+    fs::remove_file(&lock).unwrap();
+    bootstrap(&mut mirror.writer(), vec![item(A, "kept", 1)], "c1");
+    assert_refused();
 }
 
 #[test]
@@ -303,42 +327,69 @@ fn wrong_project_and_newer_version_are_refused() {
 }
 
 #[test]
-fn lost_records_or_completeness_with_surviving_cursor_require_bootstrap() {
-    for loss in [
+fn wrong_record_count_or_lost_completeness_with_surviving_cursor_require_bootstrap() {
+    for damage in [
         "DELETE FROM records",
         "DELETE FROM records WHERE sequence = 1",
         // Losing a tombstone would silently permit resurrection.
         "DELETE FROM records WHERE deleted = 1",
+        // More records than were counted.
+        "INSERT INTO records SELECT baseline_id, requester, 9, revision, deleted,
+           title, status, priority, assignee FROM records WHERE sequence = 1",
         "UPDATE baselines SET phase = 'catching_up'",
     ] {
         let mirror = MirrorFile::new();
         let mut writer = mirror.writer();
         bootstrap(&mut writer, vec![item(A, "a", 1), item(B, "b", 1)], "c1");
         deliver_poll(&mut writer, poll("c1", "c2", vec![tombstone(C, 1)])).unwrap();
-        execute(&mirror.path, loss);
+        execute(&mirror.path, damage);
         for _ in 0..2 {
             assert!(
                 matches!(read(&mirror.path), Err(MirrorError::BootstrapRequired)),
-                "{loss}"
+                "{damage}"
             );
             assert!(
                 matches!(
                     writer.begin_request(limit(100)),
                     Err(MirrorError::BootstrapRequired)
                 ),
-                "{loss}"
+                "{damage}"
             );
             let cursor: String = Connection::open(&mirror.path)
                 .unwrap()
                 .query_row("SELECT cursor FROM baselines", [], |row| row.get(0))
                 .unwrap();
-            assert_eq!(cursor, "c2", "{loss}");
+            assert_eq!(cursor, "c2", "{damage}");
             drop(writer);
             writer = mirror.writer();
         }
         bootstrap(&mut writer, vec![item(A, "recovered", 1)], "c3");
-        assert_eq!(mirror.read().items, [item(A, "recovered", 1)], "{loss}");
+        assert_eq!(mirror.read().items, [item(A, "recovered", 1)], "{damage}");
     }
+}
+
+#[test]
+fn staged_baseline_marked_complete_is_corrupt() {
+    let mirror = MirrorFile::new();
+    let mut writer = mirror.writer();
+    bootstrap(&mut writer, vec![item(A, "kept", 1)], "c1");
+    let published = mirror.read();
+    writer.begin_bootstrap().unwrap();
+    deliver_scan(&mut writer, scan(vec![item(B, "staged", 1)], None, "s2")).unwrap();
+    let pending = writer.begin_request(limit(100)).unwrap();
+    execute(
+        &mirror.path,
+        "UPDATE baselines SET phase = 'complete' WHERE slot = 'staging'",
+    );
+    let before = dump(&mirror.path);
+    let result = writer.accept(&pending, SourcePage::Poll(poll("s2", "c2", vec![])));
+    assert!(matches!(result, Err(MirrorError::Corrupt(_))), "{result:?}");
+    assert_eq!(dump(&mirror.path), before);
+    assert_eq!(mirror.read(), published);
+
+    drop(writer);
+    let result = mirror.writer().begin_request(limit(100));
+    assert!(matches!(result, Err(MirrorError::Corrupt(_))), "{result:?}");
 }
 
 #[test]

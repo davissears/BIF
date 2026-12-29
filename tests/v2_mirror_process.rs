@@ -1,23 +1,27 @@
 //! Deterministic process-crash and cross-process ownership evidence, NOT
-//! power-loss proof. The mirror's connection is private, so a child installs its
-//! COMMIT trace through SQLite's auto-extension; production has no hooks.
+//! power-loss proof, and concurrent readers. The mirror's connection is private,
+//! so a child observes it through SQLite's auto-extension; production has no hooks.
 #![cfg(unix)]
 
 #[allow(dead_code)]
 mod v2_mirror_support;
 
 use std::{
-    cell::RefCell,
-    ffi::{c_char, c_int},
+    cell::{Cell, RefCell},
+    ffi::{c_char, c_int, c_uint, c_void},
     io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
+    ptr,
+    rc::Rc,
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use bif::mirror::{Acceptance, Baseline, MirrorError, MirrorWriter, SourcePage};
+use bif::mirror::{
+    Acceptance, Baseline, MirrorError, MirrorReader, MirrorWriter, Replacement, SourcePage,
+};
 use rusqlite::{
     Connection, ErrorCode, OpenFlags,
     auto_extension::{init_auto_extension, register_auto_extension},
@@ -28,6 +32,9 @@ use v2_mirror_support::*;
 
 const READY: &str = "MIRROR_CONTROL:";
 const ESCAPED: &str = "MIRROR_RESPONSE_DELIVERED";
+const FINISHED: &str = "MIRROR_SCENARIO_FINISHED";
+/// Only a deadlock lasts this long: every finishing scenario takes a few seconds.
+const WATCHDOG: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 struct Control {
@@ -37,6 +44,11 @@ struct Control {
 }
 thread_local! {
     static CONTROL: RefCell<Option<Control>> = const { RefCell::new(None) };
+    /// Runs before each statement this thread executes. It may use another
+    /// connection only on another thread.
+    static BEFORE_STATEMENT: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    /// Connections this thread opened and has not closed.
+    static OPEN: RefCell<Vec<*mut ffi::sqlite3>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Tell the parent where this child stopped, then wait to be killed.
@@ -52,6 +64,13 @@ fn block(point: &str) {
 /// before SQLite executes it, `Profile` once it has completed. Unrelated
 /// transactions pass through. Never reenter SQLite here.
 fn trace(event: TraceEvent<'_>) {
+    if matches!(event, TraceEvent::Stmt(..)) {
+        BEFORE_STATEMENT.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
+    }
     CONTROL.with_borrow_mut(|slot| {
         let Some(control) = slot.as_mut() else {
             return;
@@ -106,6 +125,25 @@ unsafe extern "C" fn trace_new_connection(
     }
 }
 
+unsafe extern "C" fn track_new_connection(
+    db: *mut ffi::sqlite3,
+    _: *mut *mut c_char,
+    _: *const ffi::sqlite3_api_routines,
+) -> c_int {
+    unsafe extern "C" fn closed(
+        _: c_uint,
+        _: *mut c_void,
+        db: *mut c_void,
+        _: *mut c_void,
+    ) -> c_int {
+        OPEN.with_borrow_mut(|open| open.retain(|other| *other != db.cast()));
+        0
+    }
+    OPEN.with_borrow_mut(|open| open.push(db));
+    // SAFETY: SQLite supplies a live handle, and the callback only compares it.
+    unsafe { ffi::sqlite3_trace_v2(db, ffi::SQLITE_TRACE_CLOSE, Some(closed), ptr::null_mut()) }
+}
+
 fn arm(after_commit: bool) {
     CONTROL.set(Some(Control {
         after_commit,
@@ -127,12 +165,108 @@ fn page(scenario: &str) -> SourcePage {
     }
 }
 
+/// Fixed work: far more than a deadlock needs, and quick without one.
+fn open_and_close_readers(path: &Path) {
+    let expected = read(path).unwrap();
+    thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                for _ in 0..2000 {
+                    assert_eq!(read(path).unwrap(), expected);
+                }
+            });
+        }
+    });
+}
+
+/// Commit a new checkpoint before every statement a reader executes, so any read
+/// that is not one snapshot mixes two of them. Every title names its checkpoint.
+fn read_between_commits(path: &Path) {
+    // SAFETY: registered once, before this process opens any database.
+    unsafe { register_auto_extension(trace_new_connection) }.unwrap();
+    let titled = |checkpoint: u64| {
+        let title = format!("c{checkpoint}");
+        [A, B].map(|id| item(id, &title, checkpoint))
+    };
+    let mut writer = MirrorWriter::open(path, &project()).unwrap();
+    bootstrap(&mut writer, titled(1).into(), "c1");
+    let reader = MirrorReader::open(path, &project()).unwrap();
+
+    let (request, requests) = mpsc::channel();
+    let (commit, commits) = mpsc::channel();
+    let writer = thread::spawn(move || {
+        for (checkpoint, ()) in (1..).zip(requests) {
+            let (source, next) = (format!("c{checkpoint}"), format!("c{}", checkpoint + 1));
+            let replacements = titled(checkpoint + 1).map(Replacement::Upsert).into();
+            let accepted = deliver_poll(&mut writer, poll(&source, &next, replacements)).unwrap();
+            assert_eq!(accepted, Acceptance::CaughtUp);
+            commit.send(()).unwrap();
+        }
+    });
+    let committed = Rc::new(Cell::new(0));
+    let count = Rc::clone(&committed);
+    BEFORE_STATEMENT.set(Some(Box::new(move || {
+        request.send(()).unwrap();
+        commits.recv().unwrap();
+        count.set(count.get() + 1);
+    })));
+    for _ in 0..5 {
+        let before = committed.get();
+        let baseline = reader.read().unwrap();
+        assert!(
+            committed.get() > before,
+            "nothing committed during the read"
+        );
+        assert_eq!(baseline.items.len(), 2);
+        for item in &baseline.items {
+            assert_eq!(item.title, baseline.checkpoint.as_str());
+        }
+    }
+    BEFORE_STATEMENT.set(None);
+    writer.join().unwrap();
+}
+
+/// Ask the writer's own connection, because the setting is not stored in the file.
+fn writer_is_fully_synchronous(path: &Path) {
+    // SAFETY: registered once, before this process opens any database.
+    unsafe { register_auto_extension(track_new_connection) }.unwrap();
+    let mut writer = MirrorWriter::open(path, &project()).unwrap();
+    bootstrap(&mut writer, vec![], "c1");
+    let open = OPEN.with_borrow(Vec::clone);
+    let [db] = open[..] else {
+        panic!(
+            "expected only the writer's connection, found {}",
+            open.len()
+        );
+    };
+    // SAFETY: the handle has not been closed, `writer` keeps it open and idle, and
+    // this is the thread that uses it. The borrowed connection does not close it.
+    let connection = unsafe { Connection::from_handle(db) }.unwrap();
+    let synchronous: i64 = connection
+        .pragma_query_value(None, "synchronous", |row| row.get(0))
+        .unwrap();
+    assert_eq!(synchronous, 2, "synchronous must be FULL");
+    drop(connection);
+    drop(writer);
+}
+
 #[test]
 #[ignore = "child harness: invoked explicitly by the process tests"]
 fn process_mirror_child() {
     let path = std::env::var_os("BIF_MIRROR_CHILD_DATABASE").unwrap();
     let scenario = std::env::var("BIF_MIRROR_CHILD_SCENARIO").unwrap();
     let after = std::env::var_os("BIF_MIRROR_CHILD_AFTER").is_some();
+    let finishing: Option<fn(&Path)> = match scenario.as_str() {
+        "readers" => Some(open_and_close_readers),
+        "snapshot" => Some(read_between_commits),
+        "synchronous" => Some(writer_is_fully_synchronous),
+        _ => None,
+    };
+    if let Some(run) = finishing {
+        run(path.as_ref());
+        println!("\n{FINISHED}");
+        return;
+    }
     // SAFETY: registered once, before this process opens any database.
     unsafe { register_auto_extension(trace_new_connection) }.unwrap();
     match scenario.as_str() {
@@ -182,9 +316,7 @@ impl Drop for ChildGuard {
     }
 }
 
-/// Run a child to its control point, observe from here, then SIGKILL it. The
-/// observer must close its connections so none survives to tidy up the crash.
-fn kill_child_at(path: &Path, scenario: &str, point: &str, observe: impl FnOnce()) {
+fn child_command(path: &Path, scenario: &str) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -197,6 +329,35 @@ fn kill_child_at(path: &Path, scenario: &str, point: &str, observe: impl FnOnce(
         .env("BIF_MIRROR_CHILD_SCENARIO", scenario)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
+    command
+}
+
+/// Run a scenario that ends by itself. A child still running after `WATCHDOG` is
+/// killed and reported as hung.
+fn finish_child(path: &Path, scenario: &str) {
+    let mut child = ChildGuard(child_command(path, scenario).spawn().unwrap());
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            started.elapsed() < WATCHDOG,
+            "{scenario} child hung: still running after {WATCHDOG:?}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "{scenario} child failed: {status}");
+    let mut output = String::new();
+    let mut stdout = child.0.stdout.take().unwrap();
+    stdout.read_to_string(&mut output).unwrap();
+    assert!(output.contains(FINISHED), "{scenario} child did not run");
+}
+
+/// Run a child to its control point, observe from here, then SIGKILL it. The
+/// observer must close its connections so none survives to tidy up the crash.
+fn kill_child_at(path: &Path, scenario: &str, point: &str, observe: impl FnOnce()) {
+    let mut command = child_command(path, scenario);
     if point == "after" {
         command.env("BIF_MIRROR_CHILD_AFTER", "1");
     }
@@ -404,4 +565,24 @@ fn competing_process_is_refused_until_owner_dies_while_readers_continue() {
     let mut writer = mirror.writer();
     let accepted = deliver_poll(&mut writer, poll("c1", "c2", vec![])).unwrap();
     assert_eq!(accepted, Acceptance::CaughtUp);
+}
+
+/// SQLite 3.51.1 takes two internal mutexes in opposite orders when one thread
+/// closes the last connection to a database as another opens or closes one.
+#[test]
+fn threads_opening_and_closing_readers_do_not_deadlock() {
+    let (mirror, _) = published();
+    finish_child(&mirror.path, "readers");
+}
+
+#[test]
+fn read_returns_one_checkpoint_while_the_writer_commits() {
+    let mirror = MirrorFile::new();
+    finish_child(&mirror.path, "snapshot");
+}
+
+#[test]
+fn writer_connection_is_fully_synchronous() {
+    let mirror = MirrorFile::new();
+    finish_child(&mirror.path, "synchronous");
 }

@@ -8,7 +8,11 @@ mod mutation_journal_support;
 #[allow(dead_code)]
 mod v2_mirror_support;
 
-use std::{collections::VecDeque, path::PathBuf};
+use std::{
+    collections::VecDeque,
+    panic::{AssertUnwindSafe, catch_unwind, panic_any},
+    path::PathBuf,
+};
 
 use bif::{
     application::{
@@ -736,6 +740,9 @@ fn pages_reject_wrong_project_schema_duplicates_limits_and_integer_overflow() {
     assert_eq!(mirror.read().items, [largest]);
 }
 
+/// The panic of a source whose script has run out.
+const NO_RESPONSE: &str = "the source has no response";
+
 /// Replies from a script while proving the mirror is neither locked nor hidden.
 struct ScriptedSource {
     mirror: PathBuf,
@@ -760,7 +767,9 @@ impl ScriptedSource {
         if let Some(sql) = self.inject.take() {
             other.execute_batch(sql).unwrap();
         }
-        self.pages.pop_front().unwrap()
+        self.pages
+            .pop_front()
+            .unwrap_or_else(|| panic_any(NO_RESPONSE))
     }
 }
 
@@ -976,6 +985,117 @@ fn step_and_begin_bootstrap_leave_a_callers_request_active() {
         inject: None,
     };
     assert_caller_request_is_protected(&mut writer, &mut source);
+}
+
+/// What happens to the baseline while a source is being called.
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Nothing,
+    Deleted,
+    CursorMoved,
+}
+
+/// Steps that end without applying a page: `None` is a source that panics.
+fn unapplied_steps() -> Vec<(Change, Option<Result<SourcePage, &'static str>>)> {
+    let page = || SourcePage::Poll(poll("c1", "late", vec![upsert(A, "late", 2)]));
+    let mut steps = vec![(Change::Nothing, None)];
+    for change in [Change::Deleted, Change::CursorMoved] {
+        steps.extend([
+            (change, Some(Ok(page()))),
+            (change, Some(Err("offline"))),
+            (change, None),
+        ]);
+    }
+    steps
+}
+
+/// A published mirror after one such step, whose source has no response left.
+fn unapplied_step(
+    change: Change,
+    response: Option<Result<SourcePage, &'static str>>,
+) -> (MirrorFile, MirrorWriter, ScriptedSource) {
+    let mirror = MirrorFile::new();
+    let mut writer = mirror.writer();
+    bootstrap(&mut writer, vec![item(A, "old", 1)], "c1");
+    let mut source = ScriptedSource {
+        mirror: mirror.path.clone(),
+        pages: response.clone().into_iter().collect(),
+        readable: true,
+        inject: match change {
+            Change::Nothing => None,
+            Change::Deleted => Some("DELETE FROM baselines"),
+            Change::CursorMoved => Some("UPDATE baselines SET cursor = 'moved'"),
+        },
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| writer.step(&mut source, limit(100))));
+    match response {
+        Some(Ok(_)) => assert!(
+            matches!(result, Ok(Ok(Acceptance::Discarded))),
+            "{change:?}"
+        ),
+        Some(Err(reason)) => assert!(
+            matches!(result, Ok(Err(StepError::Source(actual))) if actual == reason),
+            "{change:?}"
+        ),
+        None => {
+            let panic = result.expect_err("the source's panic must reach the caller");
+            assert_eq!(panic.downcast_ref(), Some(&NO_RESPONSE));
+        }
+    }
+    (mirror, writer, source)
+}
+
+#[test]
+fn step_reports_the_real_state_after_a_step_that_applied_nothing() {
+    for (change, response) in unapplied_steps() {
+        let name = format!("{change:?}, {response:?}");
+        let (mirror, mut writer, mut source) = unapplied_step(change, response);
+        let checkpoint = match change {
+            Change::Nothing => "c1",
+            Change::CursorMoved => "moved",
+            Change::Deleted => {
+                for _ in 0..2 {
+                    let result = writer.step(&mut source, limit(100));
+                    assert!(
+                        matches!(
+                            result,
+                            Err(StepError::Mirror(MirrorError::BootstrapRequired))
+                        ),
+                        "{name}: {result:?}"
+                    );
+                }
+                continue;
+            }
+        };
+        let page = poll(checkpoint, "c2", vec![upsert(A, "new", 2)]);
+        source.pages.push_back(Ok(SourcePage::Poll(page)));
+        let result = writer.step(&mut source, limit(100));
+        assert!(
+            matches!(result, Ok(Acceptance::CaughtUp)),
+            "{name}: {result:?}"
+        );
+        assert_eq!(mirror.read().items, [item(A, "new", 2)], "{name}");
+        assert_caller_request_is_protected(&mut writer, &mut source);
+    }
+}
+
+#[test]
+fn begin_bootstrap_succeeds_after_a_step_that_applied_nothing() {
+    for (change, response) in unapplied_steps() {
+        let name = format!("{change:?}, {response:?}");
+        let (mirror, mut writer, mut source) = unapplied_step(change, response);
+        let result = writer.begin_bootstrap();
+        assert!(result.is_ok(), "{name}: {result:?}");
+        source.readable = !matches!(change, Change::Deleted);
+        let page = scan(vec![item(B, "rebuilt", 1)], None, "s2");
+        source.pages.push_back(Ok(SourcePage::Scan(page)));
+        let accepted = writer.step(&mut source, limit(100)).unwrap();
+        assert_eq!(accepted, Acceptance::Advanced, "{name}");
+        let accepted = deliver_poll(&mut writer, poll("s2", "c2", vec![])).unwrap();
+        assert_eq!(accepted, Acceptance::Published, "{name}");
+        assert_eq!(mirror.read().items, [item(B, "rebuilt", 1)], "{name}");
+        assert_caller_request_is_protected(&mut writer, &mut source);
+    }
 }
 
 /// The real server storage calls and writers, consumed as wire JSON.
