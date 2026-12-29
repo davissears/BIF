@@ -270,6 +270,17 @@ fn coordinate(field: ItemSortField) -> &'static str {
     }
 }
 
+/// Unary plus keeps idx_items_sync_scan from seeking the project alone: that
+/// gives up the ordered idx_items_read_* walk and sorts the whole project per
+/// page. With a requester equality the column stays bare, so SQLite can seek both.
+fn project_column(has_requester: bool) -> &'static str {
+    if has_requester {
+        "i.project_id"
+    } else {
+        "+i.project_id"
+    }
+}
+
 fn page_query(request: &ItemProjectionPageRequest) -> Result<Query, ItemStorageError> {
     let filters = EffectiveItemFilters::from_request(request)
         .map_err(|error| invalid_item("<query>", &error.to_string()))?;
@@ -295,10 +306,11 @@ fn page_query(request: &ItemProjectionPageRequest) -> Result<Query, ItemStorageE
                 .join(", ")
         ));
     }
-    // Unary plus keeps idx_items_sync_scan from seeking the project: that gives
-    // up the ordered idx_items_read_* walk and sorts the whole project per page.
     for (column, value) in [
-        ("+i.project_id", filters.project().map(|id| id.as_str())),
+        (
+            project_column(filters.requester().is_some()),
+            filters.project().map(|id| id.as_str()),
+        ),
         ("i.requester", filters.requester().map(|id| id.as_str())),
         ("i.priority", filters.priority().map(super::priority)),
     ] {
@@ -718,7 +730,7 @@ fn legacy_page_query(
     let mut predicates = vec![predicate];
     for (column, value) in [
         (
-            "+i.project_id", // Preserve ordered index walks; see page_query.
+            project_column(filters.requester.is_some()),
             filters.project.as_ref().map(ToString::to_string),
         ),
         (
