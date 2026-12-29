@@ -627,7 +627,7 @@ fn encode_envelope(prefix: &str, envelope: &impl Serialize) -> Result<String, Cu
     Ok(token)
 }
 
-const SUMMARY_SCHEMA_VERSION: u32 = 1;
+pub(crate) const SUMMARY_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

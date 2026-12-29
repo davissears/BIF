@@ -13,6 +13,8 @@ use crate::domain::{
 mod conditional_reads;
 mod cursors;
 pub(crate) use cursors::DecodedSyncCursor;
+#[cfg(unix)]
+pub(crate) use cursors::SUMMARY_SCHEMA_VERSION;
 mod projections;
 pub mod read_semantics;
 mod reads;
