@@ -3,9 +3,9 @@ mod maintenance_support;
 
 use bif::{
     application::{
-        Actor, ActorKind, AuthorizationRequest, Command, CursorContext, DecodedCursor, Execution,
-        HistoryOrdering, HistoryPageRequest, HistoryReadKey, MAX_CURSOR_BYTES, ObservedExecution,
-        ReadPageRequest, SyncCursorContext,
+        Actor, ActorKind, AuthorizationRequest, Command, CursorContext, CursorEncodeError,
+        DecodedCursor, Execution, HistoryOrdering, HistoryPageRequest, HistoryReadKey,
+        MAX_CURSOR_BYTES, ObservedExecution, ReadPageRequest, SyncCursorContext,
     },
     domain::{ItemId, ProjectId, RequesterId, Revision},
     storage::{
@@ -63,7 +63,7 @@ impl Source {
         }
     }
 
-    fn rejects(&self, token: &str, reason: Option<&str>) {
+    fn rejects(&self, token: &str, reason: &str) {
         let result = resolve_sync_cursor(
             &read(&self.fixture.store),
             &authorization(),
@@ -74,9 +74,7 @@ impl Source {
             panic!("expected invalid_cursor for {reason:?}");
         };
         assert!(error.restart_required());
-        if let Some(reason) = reason {
-            assert_eq!(error.reason(), reason);
-        }
+        assert_eq!(error.reason(), reason);
     }
 }
 
@@ -138,14 +136,14 @@ fn global_floor_is_inclusive_and_neither_position_can_be_in_the_future() {
         assert_eq!((window.covered_through, window.high_water), (1, 2));
     }
     for cursor in [context.checkpoint(0), context.continuation(0, 2)] {
-        source.rejects(&cursor.unwrap(), Some("expired"));
+        source.rejects(&cursor.unwrap(), "expired");
     }
     for cursor in [
         context.checkpoint(3),
         context.continuation(1, 3),
         context.checkpoint(i64::MAX),
     ] {
-        source.rejects(&cursor.unwrap(), Some("future_position"));
+        source.rejects(&cursor.unwrap(), "future_position");
     }
 }
 
@@ -156,6 +154,15 @@ fn authorization_precedes_parsing_and_storage_and_identity_precedes_disabled() {
         SyncCursorContext::new(&source.store, source.generation.as_str(), &source.project);
     let cursor = context.checkpoint(0).unwrap();
     let empty = Connection::open_in_memory().unwrap();
+    let capture = AuthorizationRequest {
+        command: Command::Capture,
+        ..authorization()
+    };
+    bif::application::authorize(&capture).unwrap();
+    assert!(matches!(
+        resolve_sync_cursor(&empty, &capture, &source.project, &cursor),
+        Err(SyncCursorError::Unauthorized)
+    ));
     let mut denied = authorization();
     denied.observed_execution = ObservedExecution::Agent {
         agent_id: "untrusted",
@@ -190,21 +197,30 @@ fn authorization_precedes_parsing_and_storage_and_identity_precedes_disabled() {
     ] {
         let mut body = checkpoint(&source);
         body[field] = value;
-        source.rejects(&token(&body.to_string()), Some(reason));
+        source.rejects(&token(&body.to_string()), reason);
     }
     let mut body = checkpoint(&source);
     body.as_object_mut().unwrap().remove("generation");
-    source.rejects(&token(&body.to_string()), Some("generation_missing"));
+    source.rejects(&token(&body.to_string()), "generation_missing");
 }
 
 #[test]
-fn sync_and_history_tokens_are_disjoint_and_sync_scope_is_bound() {
+fn page_parser_rejects_sync_tokens() {
     let source = Source::new(true);
     let generation = source.generation.as_str();
     let context = SyncCursorContext::new(&source.store, generation, &source.project);
     let sync = context.checkpoint(1).unwrap();
     assert!(sync.starts_with("bifs1."));
-    assert!(DecodedCursor::parse(&sync).is_err());
+    assert_eq!(
+        DecodedCursor::parse(&sync).unwrap_err().reason(),
+        "wrong_kind"
+    );
+}
+
+#[test]
+fn sync_resolver_rejects_history_tokens() {
+    let source = Source::new(true);
+    let generation = source.generation.as_str();
     let request = HistoryPageRequest {
         item_id: ItemId::new(
             RequesterId::new("ALICE").unwrap(),
@@ -221,16 +237,21 @@ fn sync_and_history_tokens_are_disjoint_and_sync_scope_is_bound() {
             event_index: 0,
         })
         .unwrap();
-    source.rejects(&page, None);
-    for (field, value) in [
-        ("kind", json!("scan")),
-        ("project", json!("other")),
-        ("summary_schema_version", json!(2)),
-        ("cursor_version", json!(2)),
+    source.rejects(&page, "wrong_kind");
+}
+
+#[test]
+fn sync_kind_scope_and_versions_have_distinct_errors() {
+    let source = Source::new(true);
+    for (field, value, reason) in [
+        ("kind", json!("scan"), "wrong_kind"),
+        ("project", json!("other"), "wrong_query"),
+        ("summary_schema_version", json!(2), "unsupported_version"),
+        ("cursor_version", json!(2), "unsupported_version"),
     ] {
         let mut body = checkpoint(&source);
         body[field] = value;
-        source.rejects(&token(&body.to_string()), None);
+        source.rejects(&token(&body.to_string()), reason);
     }
 }
 
@@ -260,15 +281,15 @@ fn strict_bounded_envelope_requires_integer_positions_and_explicit_high_water() 
         ] {
             let mut invalid = body.clone();
             invalid[field] = value;
-            source.rejects(&token(&invalid.to_string()), Some("malformed"));
+            source.rejects(&token(&invalid.to_string()), "malformed");
         }
         let mut missing = body.clone();
         missing.as_object_mut().unwrap().remove(field);
-        source.rejects(&token(&missing.to_string()), Some("malformed"));
+        source.rejects(&token(&missing.to_string()), "malformed");
     }
     source.rejects(
         &token(&format!("{raw}{}", " ".repeat(MAX_CURSOR_BYTES / 2))),
-        Some("oversized"),
+        "malformed",
     );
     for invalid in [
         raw.replace("\"through\":1", "\"through\":null"),
@@ -276,6 +297,85 @@ fn strict_bounded_envelope_requires_integer_positions_and_explicit_high_water() 
         raw.replace('{', "{\"through\":1,"),
         raw.replace('{', "{\"unknown\":1,"),
     ] {
-        source.rejects(&token(&invalid), Some("malformed"));
+        source.rejects(&token(&invalid), "malformed");
     }
+}
+
+#[test]
+fn invalid_positions_precede_project_mismatch() {
+    let source = Source::new(false);
+    let mut body = checkpoint(&source);
+    body["project"] = json!("other");
+    body["through"] = json!(-1);
+    source.rejects(&token(&body.to_string()), "malformed");
+}
+
+#[test]
+fn store_precedes_project_mismatch_when_disabled() {
+    let source = Source::new(false);
+    let mut body = checkpoint(&source);
+    body["project"] = json!("other");
+    body["store_id"] = json!("another-store");
+    source.rejects(&token(&body.to_string()), "wrong_store");
+}
+
+#[test]
+fn generation_precedes_project_mismatch_when_disabled() {
+    let source = Source::new(false);
+    let mut body = checkpoint(&source);
+    body["project"] = json!("other");
+    body["generation"] = json!("22222222222222222222222222222222");
+    source.rejects(&token(&body.to_string()), "wrong_generation");
+}
+
+#[test]
+fn completed_checkpoint_can_equal_durable_high_water() {
+    let source = Source::new(true);
+    let context =
+        SyncCursorContext::new(&source.store, source.generation.as_str(), &source.project);
+    let window = resolve_sync_cursor(
+        &read(&source.fixture.store),
+        &authorization(),
+        &source.project,
+        &context.checkpoint(2).unwrap(),
+    )
+    .unwrap();
+    assert_eq!((window.covered_through, window.high_water), (2, 2));
+}
+
+fn rejects_encoding(result: Result<String, CursorEncodeError>) {
+    assert!(
+        matches!(result, Err(CursorEncodeError::InvalidContext(error)) if error.reason() == "malformed")
+    );
+}
+
+#[test]
+fn cannot_encode_a_completed_poll_as_a_continuation() {
+    let source = Source::new(true);
+    let context =
+        SyncCursorContext::new(&source.store, source.generation.as_str(), &source.project);
+    rejects_encoding(context.continuation(1, 1));
+}
+
+#[test]
+fn cannot_decode_a_completed_poll_as_a_continuation() {
+    let source = Source::new(true);
+    let mut body = checkpoint(&source);
+    body["high_water"] = json!(1);
+    source.rejects(&token(&body.to_string()), "malformed");
+}
+
+#[test]
+fn cannot_encode_an_empty_store() {
+    let source = Source::new(true);
+    let context = SyncCursorContext::new("", source.generation.as_str(), &source.project);
+    rejects_encoding(context.checkpoint(1));
+}
+
+#[test]
+fn empty_store_is_malformed() {
+    let source = Source::new(true);
+    let mut body = checkpoint(&source);
+    body["store_id"] = json!("");
+    source.rejects(&token(&body.to_string()), "malformed");
 }
