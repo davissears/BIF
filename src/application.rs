@@ -40,6 +40,28 @@ pub(crate) fn prepare_sync_cursor(
     DecodedSyncCursor::parse(token).map_err(SyncInputError::InvalidCursor)
 }
 
+/// Authorize even a fresh scan before opening the source.
+pub(crate) fn prepare_scan_cursor(
+    authorization: &AuthorizationRequest<'_>,
+    token: Option<&str>,
+) -> Result<Option<(DecodedSyncCursor, ItemId)>, SyncInputError> {
+    reads::authorize_read(authorization).map_err(|_| SyncInputError::Unauthorized)?;
+    token
+        .map(DecodedSyncCursor::parse_scan)
+        .transpose()
+        .map_err(SyncInputError::InvalidCursor)
+}
+
+/// One live page and the original replay position shared across the scan.
+#[derive(Debug)]
+pub struct SyncScan {
+    pub(crate) store_id: String,
+    pub(crate) generation: String,
+    pub(crate) project: ProjectId,
+    pub(crate) start: i64,
+    pub(crate) page: ReadPage<ProjectedItemRow>,
+}
+
 /// The principal requesting an operation.
 ///
 /// A human remains the actor when an agent executes that human's instruction.

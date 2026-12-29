@@ -200,6 +200,38 @@ impl Query {
     }
 }
 
+/// Seek by immutable identity within one project, without decoding the sentinel.
+pub(super) fn scan_summaries(
+    connection: &Connection,
+    project: &ProjectId,
+    after: Option<&ItemId>,
+    limit: usize,
+) -> Result<ReadPage<ProjectedItemRow>, ItemStorageError> {
+    let kind = ItemProjectionKind::Summary;
+    let mut query = Query {
+        sql: format!("{} WHERE i.project_id = ?", select(kind)),
+        parameters: vec![Value::Text(project.as_str().to_owned())],
+    };
+    if let Some(id) = after {
+        query
+            .sql
+            .push_str(" AND (i.requester, i.sequence) > (?, ?)");
+        query
+            .parameters
+            .push(Value::Text(id.requester().as_str().to_owned()));
+        query.parameters.push(Value::Integer(id.sequence() as i64));
+    }
+    query
+        .sql
+        .push_str(" ORDER BY i.requester, i.sequence LIMIT ?");
+    query.parameters.push(Value::Integer((limit + 1) as i64));
+    let page = primary_page(connection, &query, kind, limit)?;
+    Ok(ReadPage {
+        records: hydrate(connection, page.records, kind)?,
+        has_more: page.has_more,
+    })
+}
+
 /// Load only current summary columns on the caller's journal snapshot.
 pub(super) fn sync_summaries<'a>(
     connection: &Connection,

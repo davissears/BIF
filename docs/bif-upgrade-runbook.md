@@ -66,6 +66,23 @@ generation/schema inside `BEGIN IMMEDIATE`, before replay/no-op/effective writes
 Those guards do not retrofit old binaries, enforce the operator window, or
 protect direct SQL. Direct SQL and out-of-band writers are unsupported.
 
+## Schema 5 scan index (V2-039)
+
+Within the maintenance window, preserve a verified pre-upgrade backup with
+the matching old binary or the historical backup procedure below. Open the
+candidate on a disposable copy first. A normal open upgrades schema 4 by
+adding migration 5 (`sync_scan`) and `idx_items_sync_scan` on
+`items(project_id, requester, sequence)`. Allow disk space and time to build
+the index. Compare the original migration rows, store ID, generation, F, H,
+activation flags, items and retained journal before and after opening. They
+must remain unchanged. Verify the index column order and repeat the open.
+
+This candidate requires schema 5 for offline backup, restore, activation and
+pruning. Maintenance never upgrades a store. Keep the schema-4 backup for
+rollback with its matching binary in a separate root. Preserve later writes
+before rollback and follow the restore and reconciliation rules below.
+The archived Phase E results cover schema 4 only.
+
 ## Current-schema offline backup and restore (V2-033)
 
 The CLI and `storage::maintenance::{backup, restore}` API both require the
@@ -96,7 +113,7 @@ and SQLite schema; old, future, missing/gapped or malformed histories are refuse
 without implicit migration/down-migration. Full integrity and foreign-key checks,
 store identity, journal metadata, retained `(F,H]` coverage/operation links and the
 durable allocator are validated. Arbitrary extra schema objects are unsupported.
-Historical schema-2/schema-3 backups cannot be restored using this command.
+Historical schema-2/schema-3/schema-4 backups cannot be restored using this command.
 
 Backups use the [SQLite Online Backup API](https://www.sqlite.org/backup.html),
 including committed WAL frames, and are verified standalone DELETE-journal SQLite
@@ -154,10 +171,10 @@ F-P01 freezes the
 [strict schema](fixtures/bif-v2-sync-contract.schema.json), following the
 [preparation plan](bif-v2-migration-plan.md#before-phase-f--required-preparation).
 F-P02 supplies behavioral-model checks. F-P03 implements the explicit offline
-activation CLI/API and reusable storage read guard. Actual scan/poll adapters,
-cursor decoding/enforcement and the mirror still follow in Phase F
-(V2-036/V2-042); the wire/mirror behavior below remains their normative contract,
-not implemented endpoint evidence. This procedure is for separately authorized
+activation CLI/API and reusable storage read guard. V2-036 through V2-039
+add scoped cursors, poll hydration and live scan pages in the library. CLI/MCP
+sync adapters and the mirror remain future work. The contract below describes
+their required behavior. This procedure is for separately authorized
 maintenance and disposable rehearsal, not release or live-store authorization.
 
 ### Source availability is not client completeness
