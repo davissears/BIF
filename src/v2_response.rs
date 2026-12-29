@@ -18,8 +18,8 @@ use serde::{
 
 use crate::{
     application::{
-        ActorKind, EventActor, EventExecution, ItemHistoryEvent, ItemProjection, ProjectedItemRow,
-        ReadPage, SyncBatch, SyncCursorContext,
+        ActorKind, CursorEncodeError, EventActor, EventExecution, ItemHistoryEvent, ItemProjection,
+        ProjectedItemRow, ReadPage, SyncBatch, SyncCursorContext,
     },
     domain::{AssigneeId, EventType, EventValue, ItemId, Priority, Provenance, SourceHost, Status},
 };
@@ -778,12 +778,19 @@ pub fn write_sync_poll<W: Write>(
     let mut minimum = usize::MAX;
     for prefix in batch.prefixes.iter().rev() {
         let complete = prefix.through == batch.high_water;
-        let next_cursor = if complete {
+        let cursor = if complete {
             context.checkpoint(prefix.through)
         } else {
             context.continuation(prefix.through, batch.high_water)
-        }
-        .map_err(|_| EncodeError::Read(ReadError::Internal))?;
+        };
+        // The empty string reserves the JSON quotes. Hex tokens need no escaping.
+        let (next_cursor, missing_bytes) = match cursor {
+            Ok(token) => (token, 0),
+            Err(CursorEncodeError::TooLarge {
+                encoded_token_bytes,
+            }) => (String::new(), encoded_token_bytes),
+            Err(_) => return Err(EncodeError::Read(ReadError::Internal)),
+        };
         let mut envelope = success(SyncPoll {
             source_checkpoint: &batch.source_checkpoint,
             high_water: batch.high_water,
@@ -794,11 +801,12 @@ pub fn write_sync_poll<W: Write>(
         });
         let bytes = encoded_len(&envelope)?
             .checked_add(lengths[prefix.distinct])
+            .and_then(|n| n.checked_add(missing_bytes))
             .ok_or(EncodeError::Read(ReadError::Internal))?;
         if prefix.distinct == 0 {
             ensure_envelope_fits(bytes, budget)?;
         }
-        if bytes <= budget.maximum_bytes() {
+        if missing_bytes == 0 && bytes <= budget.maximum_bytes() {
             envelope.result.replacements = &replacements[..prefix.distinct];
             return emit(output, &envelope, bytes, prefix.distinct);
         }
