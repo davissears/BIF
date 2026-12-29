@@ -481,25 +481,22 @@ pub fn write_sync_scan<W: Write>(
     budget: ResponseBudget,
 ) -> Result<ResponseStats, EncodeError> {
     let context = SyncCursorContext::new(&batch.store_id, &batch.generation, &batch.project);
-    let start = context
-        .checkpoint(batch.start)
-        .map_err(|_| EncodeError::Read(ReadError::Internal))?;
-    write_page(
-        output,
-        None,
-        Some(&start),
-        &batch.page,
-        budget,
-        |row| match context.scan(batch.start, &row.key.id) {
-            Ok(token) => Ok(CursorCandidate::Token(token)),
-            Err(CursorEncodeError::TooLarge {
-                encoded_token_bytes,
-            }) => Ok(CursorCandidate::Oversized {
-                encoded_token_bytes,
-            }),
-            Err(_) => Err(ReadError::Internal),
-        },
-    )
+    let start = scan_cursor(context.checkpoint(batch.start)).map_err(EncodeError::Read)?;
+    write_page(output, None, Some(start), &batch.page, budget, |row| {
+        scan_cursor(context.scan(batch.start, &row.key.id))
+    })
+}
+
+fn scan_cursor(result: Result<String, CursorEncodeError>) -> Result<CursorCandidate, ReadError> {
+    match result {
+        Ok(token) => Ok(CursorCandidate::Token(token)),
+        Err(CursorEncodeError::TooLarge {
+            encoded_token_bytes,
+        }) => Ok(CursorCandidate::Oversized {
+            encoded_token_bytes,
+        }),
+        Err(_) => Err(ReadError::Internal),
+    }
 }
 
 /// Page shape is shared so counting and final serialization cannot drift.
@@ -537,7 +534,7 @@ impl<R: WireRecord> Serialize for PageWire<'_, R> {
 fn write_page<W: Write, R: WireRecord, F: FnMut(&R) -> Result<CursorCandidate, ReadError>>(
     output: &mut W,
     item_id: Option<&ItemId>,
-    sync_start_cursor: Option<&str>,
+    start: Option<CursorCandidate>,
     page: &ReadPage<R>,
     budget: ResponseBudget,
     mut make_cursor: F,
@@ -545,13 +542,24 @@ fn write_page<W: Write, R: WireRecord, F: FnMut(&R) -> Result<CursorCandidate, R
     if page.records.len() > MAXIMUM_PAGE_RECORDS || (page.records.is_empty() && page.has_more) {
         return Err(EncodeError::Read(ReadError::Internal));
     }
+    // Reserve the JSON quotes for an oversized hex checkpoint and count its
+    // contents separately. Every prefix includes this same checkpoint.
+    let (sync_start_cursor, missing_bytes) = match &start {
+        None => (None, 0),
+        Some(CursorCandidate::Token(token)) => (Some(token.as_str()), 0),
+        Some(CursorCandidate::Oversized {
+            encoded_token_bytes,
+        }) => (Some(""), *encoded_token_bytes),
+    };
     let empty = success(PageWire::<R> {
         item_id,
         sync_start_cursor,
         records: &[],
         next_cursor: None,
     });
-    let empty_bytes = encoded_len(&empty)?;
+    let empty_bytes = encoded_len(&empty)?
+        .checked_add(missing_bytes)
+        .ok_or(EncodeError::Read(ReadError::Internal))?;
     if page.records.is_empty() {
         ensure_envelope_fits(empty_bytes, budget)?;
         return emit(output, &empty, empty_bytes, 0);
