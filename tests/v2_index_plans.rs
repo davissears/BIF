@@ -1,4 +1,4 @@
-//! Structural plan guarantees for the measured common paths, not scan-work bounds.
+//! Production read plans and VM work on deterministic SQLite fixtures.
 use bif::{
     application::{
         ItemListFilters, ItemListOrdering, ItemProjectionKind, ItemProjectionPageRequest,
@@ -287,4 +287,87 @@ fn journal_project_range_index_has_measured_plan_and_vm_work_not_a_wall_clock_ga
         "comparison steps={unindexed_steps}"
     );
     println!("journal range without project index: {unindexed_steps} VM steps");
+}
+
+#[test]
+fn dense_project_pages_stop_after_ordered_lookahead() {
+    use bif::{
+        application::{NamedViewStore, PageOffset, Pagination},
+        domain::ProjectId,
+        storage::ItemRepository,
+    };
+    use rusqlite::{
+        StatementStatus,
+        trace::{TraceEvent, TraceEventCodes},
+    };
+    use std::cell::Cell;
+    thread_local! {
+        static STEPS: Cell<i64> = const { Cell::new(0) };
+    }
+    fn profile(event: TraceEvent<'_>) {
+        if let TraceEvent::Profile(stmt, _) = event {
+            STEPS.set(STEPS.get() + i64::from(stmt.get_status(StatementStatus::VmStep)));
+        }
+    }
+    let mut failures = vec![];
+    let db = storage::open(":memory:").unwrap();
+    db.execute_batch("INSERT INTO projects VALUES ('bif','time'); WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < 10000)
+        INSERT INTO items(item_id,requester,project_id,sequence,title,description,status,priority,revision,captured_at,updated_at)
+        SELECT printf('ALICE:bif:%03d',x),'ALICE','bif',x,'Title','Description',CASE WHEN x%3=0 THEN 'ready' ELSE 'done' END,'P1',1,printf('%05d',x),'updated' FROM n;
+        INSERT INTO item_provenance SELECT item_id,'delta','thread','message','url','repo','rev','context' FROM items;
+        INSERT INTO item_acceptance_criteria SELECT item_id,0,'Criterion' FROM items;").unwrap();
+
+    for analyzed in [false, true] {
+        if analyzed {
+            db.execute_batch("ANALYZE").unwrap();
+        }
+        for (view, ordering, legacy) in [
+            (NamedView::All, ItemListOrdering::NewestFirst, false),
+            (NamedView::Ready, ItemListOrdering::Next, false),
+            (NamedView::Ready, ItemListOrdering::Next, true),
+        ] {
+            let mut request = ItemProjectionPageRequest {
+                view,
+                ordering,
+                configured_requester: RequesterId::new("alice").unwrap(),
+                filters: ItemListFilters {
+                    project: Some(ProjectId::new("bif").unwrap()),
+                    ..Default::default()
+                },
+                projection: ItemProjectionKind::Summary,
+                page: ReadPageRequest::new(10, None).unwrap(),
+            };
+            for offset in [0, 10] {
+                // SQLite retains VM counters across cached statement executions.
+                db.flush_prepared_statement_cache();
+                db.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(profile));
+                if legacy {
+                    let page = ItemRepository::new(&db)
+                        .select_item_page(
+                            view,
+                            &request.configured_requester,
+                            &request.filters,
+                            ordering,
+                            Pagination::new(request.page.limit, PageOffset::new(offset)),
+                        )
+                        .unwrap();
+                    assert_eq!(page.items.len(), 10);
+                } else {
+                    let page = ProjectionRepository::new(&db)
+                        .select_projection_page(&request)
+                        .unwrap();
+                    assert_eq!(page.records.len(), 10);
+                    request.page.after = Some(page.records.last().unwrap().key.clone());
+                }
+                db.trace_v2(TraceEventCodes::empty(), None);
+                // Ordered reads use under 2,000 steps here, including hydration.
+                // Allow small tie sorts, but less than one step per project row.
+                let steps = STEPS.take();
+                if !(1..10000).contains(&steps) {
+                    failures.push(format!("{ordering:?} legacy={legacy} offset={offset} analyzed={analyzed}: {steps} VM steps"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
