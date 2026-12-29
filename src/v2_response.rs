@@ -19,7 +19,7 @@ use serde::{
 use crate::{
     application::{
         ActorKind, EventActor, EventExecution, ItemHistoryEvent, ItemProjection, ProjectedItemRow,
-        ReadPage,
+        ReadPage, SyncBatch, SyncCursorContext,
     },
     domain::{AssigneeId, EventType, EventValue, ItemId, Priority, Provenance, SourceHost, Status},
 };
@@ -721,23 +721,103 @@ struct AuditWire<'a> {
     provenance: ProvenanceWire<'a>,
 }
 
+// All projections share one ordered rule for their common fields.
+macro_rules! summary {
+    ($item:expr) => {
+        SummaryWire {
+            id: DisplayWire(&$item.id),
+            title: &$item.title,
+            status: status($item.status),
+            priority: $item.priority.map(priority),
+            assignee: $item.assignee.as_ref().map(AssigneeId::as_str),
+            revision: $item.revision.get(),
+        }
+    };
+}
+
+#[derive(Serialize)]
+struct Upsert<'a> {
+    kind: &'static str,
+    item: SummaryWire<'a>,
+}
+
+#[derive(Serialize)]
+struct SyncPoll<'a> {
+    source_checkpoint: &'a str,
+    high_water: i64,
+    through: i64,
+    complete: bool,
+    replacements: &'a [Upsert<'a>],
+    next_cursor: String,
+}
+
+/// Fit journal prefixes, including repeated identities and the exact cursor at each boundary.
+pub fn write_sync_poll<W: Write>(
+    output: &mut W,
+    batch: &SyncBatch,
+    budget: ResponseBudget,
+) -> Result<ResponseStats, EncodeError> {
+    let context = SyncCursorContext::new(&batch.store_id, &batch.generation, &batch.project);
+    let mut replacements = Vec::with_capacity(batch.summaries.len());
+    // Additional bytes inside the empty array, indexed by distinct count.
+    let mut lengths = vec![0usize];
+    for item in &batch.summaries {
+        let upsert = Upsert {
+            kind: "upsert",
+            item: summary!(item),
+        };
+        let bytes = encoded_len(&upsert)?;
+        let total = lengths[replacements.len()]
+            .checked_add(bytes)
+            .and_then(|n| n.checked_add(usize::from(!replacements.is_empty())))
+            .ok_or(EncodeError::Read(ReadError::Internal))?;
+        lengths.push(total);
+        replacements.push(upsert);
+    }
+
+    let mut minimum = usize::MAX;
+    for prefix in batch.prefixes.iter().rev() {
+        let complete = prefix.through == batch.high_water;
+        let next_cursor = if complete {
+            context.checkpoint(prefix.through)
+        } else {
+            context.continuation(prefix.through, batch.high_water)
+        }
+        .map_err(|_| EncodeError::Read(ReadError::Internal))?;
+        let mut envelope = success(SyncPoll {
+            source_checkpoint: &batch.source_checkpoint,
+            high_water: batch.high_water,
+            through: prefix.through,
+            complete,
+            replacements: &[],
+            next_cursor,
+        });
+        let bytes = encoded_len(&envelope)?
+            .checked_add(lengths[prefix.distinct])
+            .ok_or(EncodeError::Read(ReadError::Internal))?;
+        if prefix.distinct == 0 {
+            ensure_envelope_fits(bytes, budget)?;
+        }
+        if bytes <= budget.maximum_bytes() {
+            envelope.result.replacements = &replacements[..prefix.distinct];
+            return emit(output, &envelope, bytes, prefix.distinct);
+        }
+        if prefix.distinct == 1 {
+            minimum = minimum.min(bytes);
+        }
+    }
+    Err(oversized(
+        RecordKind::Item,
+        batch.summaries[0].id.to_string(),
+        budget,
+        minimum,
+    ))
+}
+
 struct ProjectionWire<'a>(&'a ItemProjection);
 
 impl Serialize for ProjectionWire<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // All projections share one ordered rule for their common fields.
-        macro_rules! summary {
-            ($item:expr) => {
-                SummaryWire {
-                    id: DisplayWire(&$item.id),
-                    title: &$item.title,
-                    status: status($item.status),
-                    priority: $item.priority.map(priority),
-                    assignee: $item.assignee.as_ref().map(AssigneeId::as_str),
-                    revision: $item.revision.get(),
-                }
-            };
-        }
         macro_rules! work {
             ($item:expr) => {
                 WorkWire {

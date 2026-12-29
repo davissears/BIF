@@ -201,3 +201,22 @@ impl From<&Item> for ItemAudit {
         )
     }
 }
+
+/// Owned snapshot data, ordered by first occurrence in the journal.
+#[derive(Debug)]
+pub struct SyncBatch {
+    pub(crate) store_id: String,
+    pub(crate) generation: String,
+    pub(crate) project: ProjectId,
+    pub(crate) source_checkpoint: String,
+    pub(crate) high_water: i64,
+    pub(crate) summaries: Vec<ItemSummary>,
+    pub(crate) prefixes: Vec<SyncPrefix>,
+}
+
+/// Coverage and replacement count for one possible page boundary.
+#[derive(Debug)]
+pub(crate) struct SyncPrefix {
+    pub through: i64,
+    pub distinct: usize,
+}

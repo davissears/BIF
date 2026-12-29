@@ -22,7 +22,8 @@ pub use cursors::{
     CursorContext, CursorEncodeError, DecodedCursor, InvalidCursor, InvalidCursorReason,
     MAX_CURSOR_BYTES, SyncCursorContext,
 };
-pub use projections::{ItemAudit, ItemSummary, ItemWork};
+pub(crate) use projections::SyncPrefix;
+pub use projections::{ItemAudit, ItemSummary, ItemWork, SyncBatch};
 pub use reads::*;
 
 pub(crate) enum SyncInputError {

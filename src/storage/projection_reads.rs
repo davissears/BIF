@@ -200,6 +200,34 @@ impl Query {
     }
 }
 
+/// Load only current summary columns on the caller's journal snapshot.
+pub(super) fn sync_summaries<'a>(
+    connection: &Connection,
+    ids: impl Iterator<Item = &'a str>,
+) -> Result<HashMap<String, ItemSummary>, ItemStorageError> {
+    let kind = ItemProjectionKind::Summary;
+    let parameters: Vec<_> = ids.map(|id| Value::Text(id.to_owned())).collect();
+    if parameters.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = std::iter::repeat_n("?", parameters.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let query = Query {
+        sql: format!("{} WHERE i.item_id IN ({placeholders})", select(kind)),
+        parameters,
+    };
+    primary_rows(connection, &query, kind)?
+        .into_iter()
+        .map(|row| {
+            let ItemProjection::Summary(summary) = row.project(kind, Vec::new())?.item else {
+                unreachable!("requested summary projection")
+            };
+            Ok((summary.id.to_string(), summary))
+        })
+        .collect()
+}
+
 fn coordinate(field: ItemSortField) -> &'static str {
     match field {
         ItemSortField::PriorityRank => PRIORITY_RANK,
