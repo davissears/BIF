@@ -578,9 +578,16 @@ impl io::Write for BoundedEnvelope {
 fn decode_envelope<T: de::DeserializeOwned>(token: &str, prefix: &str) -> Result<T, InvalidCursor> {
     use InvalidCursorReason::*;
     if token.len() > MAX_CURSOR_BYTES {
-        return Err(InvalidCursor(Oversized));
+        return Err(InvalidCursor(if prefix == SYNC_PREFIX {
+            Malformed
+        } else {
+            Oversized
+        }));
     }
-    if prefix == SYNC_PREFIX && token.starts_with(PREFIX) {
+    // Within the size bound, a known prefix selects the family before payload parsing.
+    if (prefix == SYNC_PREFIX && token.starts_with(PREFIX))
+        || (prefix == PREFIX && token.starts_with(SYNC_PREFIX))
+    {
         return Err(InvalidCursor(WrongKind));
     }
     let hex = token.strip_prefix(prefix).ok_or(InvalidCursor(Malformed))?;
@@ -636,8 +643,12 @@ struct SyncEnvelope<S = String> {
     high_water: Option<i64>,
 }
 
-fn validate_positions(through: i64, high_water: Option<i64>) -> Result<(), InvalidCursor> {
-    if through < 0 || high_water.is_some_and(|h| h < through) {
+fn validate_sync_fields(
+    store_id: &str,
+    through: i64,
+    high_water: Option<i64>,
+) -> Result<(), InvalidCursor> {
+    if store_id.is_empty() || through < 0 || high_water.is_some_and(|h| h <= through) {
         return Err(InvalidCursor(InvalidCursorReason::Malformed));
     }
     Ok(())
@@ -668,7 +679,8 @@ impl<'a> SyncCursorContext<'a> {
     }
 
     fn encode(&self, through: i64, high_water: Option<i64>) -> Result<String, CursorEncodeError> {
-        validate_positions(through, high_water).map_err(CursorEncodeError::InvalidContext)?;
+        validate_sync_fields(self.store_id, through, high_water)
+            .map_err(CursorEncodeError::InvalidContext)?;
         crate::storage::journal::Generation::parse(self.generation).map_err(|_| {
             CursorEncodeError::InvalidContext(InvalidCursor(InvalidCursorReason::Malformed))
         })?;
@@ -688,8 +700,9 @@ impl<'a> SyncCursorContext<'a> {
     }
 }
 
-/// Project-bound parameters awaiting source and coverage checks in a snapshot.
+/// Structurally valid parameters awaiting source, project and coverage checks.
 pub(crate) struct DecodedSyncCursor {
+    pub project: ProjectId,
     pub store_id: String,
     pub generation: crate::storage::journal::Generation,
     pub through: i64,
@@ -697,7 +710,7 @@ pub(crate) struct DecodedSyncCursor {
 }
 
 impl DecodedSyncCursor {
-    pub(crate) fn parse(token: &str, project: &ProjectId) -> Result<Self, InvalidCursor> {
+    pub(super) fn parse(token: &str) -> Result<Self, InvalidCursor> {
         use InvalidCursorReason::*;
         let envelope: SyncEnvelope = decode_envelope(token, SYNC_PREFIX)?;
         if envelope.cursor_version != CURSOR_VERSION
@@ -717,11 +730,9 @@ impl DecodedSyncCursor {
         if scope.as_str() != envelope.project {
             return Err(InvalidCursor(Malformed));
         }
-        if &scope != project {
-            return Err(InvalidCursor(WrongQuery));
-        }
-        validate_positions(envelope.through, envelope.high_water)?;
+        validate_sync_fields(&envelope.store_id, envelope.through, envelope.high_water)?;
         Ok(Self {
+            project: scope,
             store_id: envelope.store_id,
             generation,
             through: envelope.through,

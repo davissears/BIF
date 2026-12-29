@@ -25,6 +25,20 @@ pub use cursors::{
 pub use projections::{ItemAudit, ItemSummary, ItemWork};
 pub use reads::*;
 
+pub(crate) enum SyncInputError {
+    Unauthorized,
+    InvalidCursor(InvalidCursor),
+}
+
+/// Authorize before interpreting untrusted cursor input or opening a snapshot.
+pub(crate) fn prepare_sync_cursor(
+    authorization: &AuthorizationRequest<'_>,
+    token: &str,
+) -> Result<DecodedSyncCursor, SyncInputError> {
+    reads::authorize_read(authorization).map_err(|_| SyncInputError::Unauthorized)?;
+    DecodedSyncCursor::parse(token).map_err(SyncInputError::InvalidCursor)
+}
+
 /// The principal requesting an operation.
 ///
 /// A human remains the actor when an agent executes that human's instruction.

@@ -10,7 +10,8 @@ use std::{fmt, num::NonZeroU32};
 use rusqlite::{Connection, Transaction, params};
 
 use crate::application::{
-    AuthorizationRequest, Command, DecodedSyncCursor, InvalidCursor, InvalidCursorReason, authorize,
+    AuthorizationRequest, DecodedSyncCursor, InvalidCursor, InvalidCursorReason, SyncInputError,
+    prepare_sync_cursor,
 };
 use crate::domain::ProjectId;
 
@@ -260,8 +261,17 @@ impl<'connection> JournalSnapshot<'connection> {
         Ok(())
     }
 
-    fn sync_window(&self, cursor: DecodedSyncCursor) -> Result<SyncWindow, SyncCursorError> {
+    fn sync_window(
+        &self,
+        project: &ProjectId,
+        cursor: DecodedSyncCursor,
+    ) -> Result<SyncWindow, SyncCursorError> {
         self.require_sync(Some((&cursor.store_id, &cursor.generation)))?;
+        if &cursor.project != project {
+            return Err(SyncCursorError::InvalidCursor(InvalidCursor(
+                InvalidCursorReason::WrongQuery,
+            )));
+        }
         let high_water = cursor.high_water.unwrap_or(self.metadata.high_water);
         self.validate_range(&cursor.generation, cursor.through, high_water)?;
         Ok(SyncWindow {
@@ -319,6 +329,26 @@ pub enum SyncCursorError {
     Storage(JournalError),
 }
 
+impl fmt::Display for SyncCursorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unauthorized => f.write_str("unauthorized sync request"),
+            Self::InvalidCursor(error) => write!(f, "invalid sync cursor ({})", error.reason()),
+            Self::SyncDisabled => f.write_str("sync disabled"),
+            Self::Storage(_) => f.write_str("failed to read sync journal"),
+        }
+    }
+}
+
+impl std::error::Error for SyncCursorError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Storage(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 impl From<JournalError> for SyncCursorError {
     fn from(error: JournalError) -> Self {
         use InvalidCursorReason::*;
@@ -349,13 +379,12 @@ pub fn resolve_sync_cursor(
     project: &ProjectId,
     token: &str,
 ) -> Result<SyncWindow, SyncCursorError> {
-    if !matches!(authorization.command, Command::Read) || authorize(authorization).is_err() {
-        return Err(SyncCursorError::Unauthorized);
-    }
-    let cursor =
-        DecodedSyncCursor::parse(token, project).map_err(SyncCursorError::InvalidCursor)?;
+    let cursor = prepare_sync_cursor(authorization, token).map_err(|error| match error {
+        SyncInputError::Unauthorized => SyncCursorError::Unauthorized,
+        SyncInputError::InvalidCursor(error) => SyncCursorError::InvalidCursor(error),
+    })?;
     let snapshot = JournalSnapshot::begin(connection)?;
-    let window = snapshot.sync_window(cursor)?;
+    let window = snapshot.sync_window(project, cursor)?;
     snapshot.finish()?;
     Ok(window)
 }
