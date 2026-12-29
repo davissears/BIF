@@ -68,7 +68,7 @@ const MIGRATIONS: &[Migration] = &[
         version: 5,
         name: "sync_scan",
         sql: include_str!("../migrations/0005_sync_scan.sql"),
-        checksum: "d6d17f02e8ae0a15c5bf248ba23cf2e19bd154fa89fa18975447b5950a9ee059",
+        checksum: "ba5b335e531cb03677fdc3553ae5b31776da927f46d374b7063c7c5194bfb9c1",
         initialize: None,
     },
 ];

@@ -365,7 +365,7 @@ fn every_registered_checksum_is_pinned_and_v3_tampering_is_rejected() {
         (
             5,
             "sync_scan".into(),
-            "d6d17f02e8ae0a15c5bf248ba23cf2e19bd154fa89fa18975447b5950a9ee059".into()
+            "ba5b335e531cb03677fdc3553ae5b31776da927f46d374b7063c7c5194bfb9c1".into()
         )
     );
     connection

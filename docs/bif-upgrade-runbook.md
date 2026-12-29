@@ -68,14 +68,19 @@ protect direct SQL. Direct SQL and out-of-band writers are unsupported.
 
 ## Schema 5 scan index (V2-039)
 
-Within the maintenance window, preserve a verified pre-upgrade backup with
-the matching old binary or the historical backup procedure below. Open the
+Within the maintenance window, preserve a verified pre-upgrade backup with the
+matching old binary or the historical backup procedure below. Open the
 candidate on a disposable copy first. A normal open upgrades schema 4 by
-adding migration 5 (`sync_scan`) and `idx_items_sync_scan` on
-`items(project_id, requester, sequence)`. Allow disk space and time to build
-the index. Compare the original migration rows, store ID, generation, F, H,
+adding migration 5 (`sync_scan`) and the partial index `idx_items_sync_scan`
+on `items(project_id, requester, sequence) WHERE sequence > 0`. Every item
+satisfies that predicate, so the index covers the whole table. SQLite uses it
+only for a query that states the predicate, which only the sync scan does;
+ordinary reads keep their schema 4 indexes. The scan names the index
+explicitly and fails if it is missing. Allow disk space and time to build the
+index. Compare the original migration rows, store ID, generation, F, H,
 activation flags, items and retained journal before and after opening. They
-must remain unchanged. Verify the index column order and repeat the open.
+must remain unchanged. Verify the index column order and predicate, and repeat
+the open.
 
 This candidate requires schema 5 for offline backup, restore, activation and
 pruning. Maintenance never upgrades a store. Keep the schema-4 backup for
@@ -150,9 +155,10 @@ after publication can mean a complete restore committed but final verification
 failed; an error is not an assertion that no commit happened. After verified
 restore, restart **all** clients. Old page/history continuations fail as stale;
 old item validators must refetch, never falsely return `not_modified`.
-Later writes are preserved, **not reconciled or reapplied**. Actual sync expiry,
-bootstrap and reconciliation remain V2-036/V2-039 work; this command activates
-neither synchronization nor a sync cycle.
+Later writes are preserved, **not reconciled or reapplied**. Cursor expiry and
+bootstrap scan pages exist in the library; CLI/MCP sync adapters, the mirror and
+reconciliation remain future work. This command activates neither synchronization
+nor a sync cycle.
 
 Focused disposable tests cover WAL-only committed frames, pre-publication
 failures, incomplete Online Backup rollback and killed/reaped test-only backup

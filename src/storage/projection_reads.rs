@@ -201,6 +201,9 @@ impl Query {
 }
 
 /// Seek by immutable identity within one project, without decoding the sentinel.
+/// `i.sequence > 0` holds for every item. Stating it, as a literal, is what makes
+/// the partial idx_items_sync_scan usable here. INDEXED BY is needed because stale
+/// or sampled statistics can pick a skip-scan that visits every requester in the store.
 pub(super) fn scan_summaries(
     connection: &Connection,
     project: &ProjectId,
@@ -209,7 +212,10 @@ pub(super) fn scan_summaries(
 ) -> Result<ReadPage<ProjectedItemRow>, ItemStorageError> {
     let kind = ItemProjectionKind::Summary;
     let mut query = Query {
-        sql: format!("{} WHERE i.project_id = ?", select(kind)),
+        sql: format!(
+            "{} INDEXED BY idx_items_sync_scan WHERE i.project_id = ? AND i.sequence > 0",
+            select(kind)
+        ),
         parameters: vec![Value::Text(project.as_str().to_owned())],
     };
     if let Some(id) = after {
@@ -270,17 +276,6 @@ fn coordinate(field: ItemSortField) -> &'static str {
     }
 }
 
-/// Unary plus keeps idx_items_sync_scan from seeking the project alone: that
-/// gives up the ordered idx_items_read_* walk and sorts the whole project per
-/// page. With a requester equality the column stays bare, so SQLite can seek both.
-fn project_column(has_requester: bool) -> &'static str {
-    if has_requester {
-        "i.project_id"
-    } else {
-        "+i.project_id"
-    }
-}
-
 fn page_query(request: &ItemProjectionPageRequest) -> Result<Query, ItemStorageError> {
     let filters = EffectiveItemFilters::from_request(request)
         .map_err(|error| invalid_item("<query>", &error.to_string()))?;
@@ -307,10 +302,7 @@ fn page_query(request: &ItemProjectionPageRequest) -> Result<Query, ItemStorageE
         ));
     }
     for (column, value) in [
-        (
-            project_column(filters.requester().is_some()),
-            filters.project().map(|id| id.as_str()),
-        ),
+        ("i.project_id", filters.project().map(|id| id.as_str())),
         ("i.requester", filters.requester().map(|id| id.as_str())),
         ("i.priority", filters.priority().map(super::priority)),
     ] {
@@ -730,7 +722,7 @@ fn legacy_page_query(
     let mut predicates = vec![predicate];
     for (column, value) in [
         (
-            project_column(filters.requester.is_some()),
+            "i.project_id",
             filters.project.as_ref().map(ToString::to_string),
         ),
         (
