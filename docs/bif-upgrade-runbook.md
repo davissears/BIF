@@ -355,7 +355,9 @@ Operating the V2-040 mirror files:
   and the operating system releases the lock itself. A writer whose files were
   replaced fails with an ownership error; close it and open a new one.
 - Keep the mirror on a **local filesystem**. Network filesystems may not honor
-  the lock or SQLite's shared memory.
+  the lock or SQLite's shared memory. On macOS use **APFS**: creating a mirror
+  needs an exclusive rename, and a volume without one, such as exFAT, fails with
+  "Operation not supported" (code 45) and leaves no mirror behind.
 - A crash while creating a mirror can leave `.bif-mirror-*` files in its
   directory. Once no writer is running, they can be deleted. On a Linux filesystem
   without no-replace rename, such a file can be a second hard link to the finished

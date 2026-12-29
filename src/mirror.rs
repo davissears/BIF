@@ -176,6 +176,9 @@ pub struct MirrorWriter {
     connection: Connection,
     ownership: Ownership,
     project: ProjectId,
+    /// An attempt that `step` gave up on but could not clear from the database.
+    /// Nobody holds its request, so the next one may replace it.
+    unreleased: Option<String>,
 }
 
 impl MirrorWriter {
@@ -210,17 +213,18 @@ impl MirrorWriter {
             connection,
             ownership,
             project: project.clone(),
+            unreleased: None,
         })
     }
 
     /// Replaces any staged baseline with a fresh one, keeping the published one.
     pub fn begin_bootstrap(&mut self) -> Result<(), MirrorError> {
         let transaction = begin_write(&mut self.connection, &self.ownership)?;
-        if store::load_attempt(&transaction)?.is_some() {
-            return Err(MirrorError::RequestActive);
-        }
+        require_no_active_request(&store::load_attempt(&transaction)?, &self.unreleased)?;
+        store::save_attempt(&transaction, None)?;
         store::restart_staging(&transaction)?;
         transaction.commit()?;
+        self.unreleased = None;
         Ok(())
     }
 
@@ -229,9 +233,7 @@ impl MirrorWriter {
     pub fn begin_request(&mut self, limit: PageSize) -> Result<PendingRequest, MirrorError> {
         let transaction = begin_write(&mut self.connection, &self.ownership)?;
         let state = PersistedState::load(&transaction)?;
-        if state.attempt.is_some() {
-            return Err(MirrorError::RequestActive);
-        }
+        require_no_active_request(&state.attempt, &self.unreleased)?;
         let target = state.target().ok_or(MirrorError::BootstrapRequired)?;
         target.require_intact(&transaction)?;
         let pending = PendingRequest {
@@ -243,6 +245,7 @@ impl MirrorWriter {
         };
         store::save_attempt(&transaction, Some(&pending.attempt))?;
         transaction.commit()?;
+        self.unreleased = None;
         Ok(pending)
     }
 
@@ -309,7 +312,8 @@ impl MirrorWriter {
 
     /// Performs one request against `source` and accepts its response.
     ///
-    /// A failed request is abandoned, so the next step starts a new one.
+    /// A failed request is released, so the next step starts a new one. If the
+    /// release cannot be written either, the next request or bootstrap completes it.
     pub fn step<S: SyncSource>(
         &mut self,
         source: &mut S,
@@ -327,10 +331,9 @@ impl MirrorWriter {
         let result = response
             .map_err(StepError::Source)
             .and_then(|page| self.accept(&pending, page).map_err(StepError::Mirror));
-        if result.is_err() {
-            // The first failure is the useful one. If this fails too, the request
-            // stays active and the next call reports it.
-            let _ = self.abandon(&pending);
+        // The first failure is the useful one, so a second is only remembered.
+        if result.is_err() && self.abandon(&pending).is_err() {
+            self.unreleased = Some(pending.attempt);
         }
         result
     }
@@ -345,6 +348,17 @@ fn begin_write<'connection>(
     // Lost ownership explains any failure to begin, so it is reported first.
     ownership.verify()?;
     Ok(transaction?)
+}
+
+/// Refuses to replace a request that a caller may still hold.
+fn require_no_active_request(
+    attempt: &Option<String>,
+    unreleased: &Option<String>,
+) -> Result<(), MirrorError> {
+    if attempt.is_some() && attempt != unreleased {
+        return Err(MirrorError::RequestActive);
+    }
+    Ok(())
 }
 
 struct PersistedState {
@@ -653,9 +667,24 @@ impl From<rusqlite::Error> for MirrorError {
                 Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => {
                     Self::Corrupt("damaged database file")
                 }
+                _ if is_generic_sqlite_error(&error) => Self::Corrupt("damaged database schema"),
                 _ => Self::Sqlite(error),
             },
         }
+    }
+}
+
+/// Whether this is SQLite's generic error, such as "no such table". All mirror SQL
+/// is fixed, so on a supported version only a damaged schema causes it.
+fn is_generic_sqlite_error(error: &rusqlite::Error) -> bool {
+    match error {
+        // rusqlite uses the second form when SQLite reports a position in the SQL,
+        // as for "no such column".
+        rusqlite::Error::SqliteFailure(error, _) | rusqlite::Error::SqlInputError { error, .. } => {
+            // The low byte of an extended code is its primary code.
+            error.extended_code & 0xff == rusqlite::ffi::SQLITE_ERROR
+        }
+        _ => false,
     }
 }
 
