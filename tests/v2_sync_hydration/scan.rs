@@ -148,6 +148,12 @@ fn scan_rechecks_authorization_identity_availability_and_coverage() {
     let fresh = fresh["next_cursor"].as_str().unwrap();
     db.execute_batch("UPDATE journal_metadata SET sync_enabled=0")
         .unwrap();
+    reject(
+        &storage::open(&other.store).unwrap(),
+        &ProjectId::new("other").unwrap(),
+        fresh,
+        "wrong_store",
+    );
     for input in [None, Some(fresh)] {
         assert!(matches!(
             scan_sync_page(&db, &authorization(), &p, input, limit),
@@ -259,4 +265,87 @@ fn numeric_scan_seeks_within_dense_requester_before_and_after_analyze() {
             assert!((1..5000).contains(steps), "{steps} {sql}");
         }
     }
+}
+
+// Compare with an ordinary page. Each extra ASCII project byte adds two
+// hex digits per cursor and one byte to the emitted item ID.
+fn oversized_start(populated: bool) -> (EncodeError, usize, String) {
+    let (_fixture, db, bif) = store();
+    let short = if populated {
+        bif
+    } else {
+        ProjectId::new("xxx").unwrap()
+    };
+    let (reference, bytes) = page(&db, &short, None, 1, MAXIMUM_RESPONSE_BYTES);
+    assert_eq!(reference["next_cursor"].is_string(), populated);
+    let name = "x".repeat(524_288);
+    let delta = name.len() - short.as_str().len();
+    assert!(reference["sync_start_cursor"].as_str().unwrap().len() + 2 * delta > MAX_CURSOR_BYTES);
+    let project = ProjectId::new(&name).unwrap();
+    if populated {
+        db.execute("INSERT INTO projects VALUES(?1,'now')", [&name])
+            .unwrap();
+        db.execute("INSERT INTO items(item_id,requester,project_id,sequence,title,status,revision,captured_at,updated_at)
+            SELECT replace(item_id,'bif',?1),requester,?1,sequence,title,status,revision,captured_at,updated_at
+            FROM items WHERE project_id='bif'", [&name]).unwrap();
+    }
+    let batch = scan_sync_page(
+        &db,
+        &authorization(),
+        &project,
+        None,
+        PageSize::new(1).unwrap(),
+    )
+    .unwrap();
+    let mut out = vec![];
+    let err = write_sync_scan(&mut out, &batch, ResponseBudget::default()).unwrap_err();
+    assert!(out.is_empty());
+    (
+        err,
+        bytes + delta * if populated { 5 } else { 2 },
+        A.replace("bif", &name),
+    )
+}
+
+#[test]
+fn oversized_start_on_empty_scan_reports_exact_envelope_size() {
+    let (err, bytes, _) = oversized_start(false);
+    let EncodeError::EnvelopeTooLarge {
+        maximum_response_bytes,
+        minimum_required_bytes,
+    } = err
+    else {
+        panic!("{err:?}")
+    };
+    assert_eq!(maximum_response_bytes, MAXIMUM_RESPONSE_BYTES);
+    assert_eq!(minimum_required_bytes, bytes);
+}
+
+#[test]
+fn oversized_start_on_populated_scan_includes_next_cursor_in_first_item_size() {
+    let (err, bytes, id) = oversized_start(true);
+    let EncodeError::Read(ReadError::PayloadTooLarge(details)) = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(details.record_kind, RecordKind::Item);
+    assert!(details.record_id == id);
+    assert_eq!(details.maximum_response_bytes, MAXIMUM_RESPONSE_BYTES);
+    assert_eq!(details.minimum_required_bytes, bytes);
+}
+
+#[test]
+fn scan_resumes_in_requester_order_when_one_name_is_a_prefix() {
+    let (_fixture, db, p) = store();
+    db.execute_batch("INSERT INTO items(item_id,requester,project_id,sequence,title,status,revision,captured_at,updated_at)
+        VALUES('ALICE-A:bif:001','ALICE-A','bif',1,'title','ready',1,'now','now')").unwrap();
+    let (first, _) = page(&db, &p, None, 2, MAXIMUM_RESPONSE_BYTES);
+    assert_eq!(ids(&first), [A, B]);
+    let (last, _) = page(
+        &db,
+        &p,
+        Some(first["next_cursor"].as_str().unwrap()),
+        2,
+        MAXIMUM_RESPONSE_BYTES,
+    );
+    assert_eq!(ids(&last), ["ALICE-A:bif:001"]);
 }

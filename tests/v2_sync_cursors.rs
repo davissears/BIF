@@ -379,3 +379,72 @@ fn empty_store_is_malformed() {
     body["store_id"] = json!("");
     source.rejects(&token(&body.to_string()), "malformed");
 }
+
+#[test]
+fn scan_requires_a_strict_boundary_and_rejects_poll_fields() {
+    use bif::{application::PageSize, storage::journal::scan_sync_page};
+    let source = Source::new(true);
+    let db = read(&source.fixture.store);
+    let scan = |raw: &str| {
+        scan_sync_page(
+            &db,
+            &authorization(),
+            &source.project,
+            Some(&token(raw)),
+            PageSize::new(1).unwrap(),
+        )
+    };
+    let reject = |raw: &str, reason: &str| {
+        let Err(SyncCursorError::InvalidCursor(error)) = scan(raw) else {
+            panic!("expected {reason} for {raw}");
+        };
+        assert!(error.restart_required());
+        assert_eq!(error.reason(), reason, "{raw}");
+    };
+    let mut body = checkpoint(&source);
+    reject(&body.to_string(), "wrong_kind");
+    body["kind"] = json!("scan");
+    reject(&body.to_string(), "malformed");
+    body["boundary"] = json!({"requester":"ALICE","sequence":1});
+    let raw = body.to_string();
+    scan(&raw).unwrap();
+    source.rejects(&token(&raw), "wrong_kind");
+    source.rejects(&token(&raw.replace("\"scan\"", "\"sync\"")), "malformed");
+    reject(
+        &raw.replace("\"sequence\":1", "\"sequence\":1,\"sequence\":2"),
+        "malformed",
+    );
+    for boundary in [
+        Value::Null,
+        json!(["ALICE", 1]),
+        json!({"requester":"ALICE","sequence":1,"extra":1}),
+        json!({"requester":"alice","sequence":1}),
+        json!({"requester":"!","sequence":1}),
+        json!({"requester":"ALICE","sequence":0}),
+        json!({"requester":"ALICE","sequence":-1}),
+        json!({"requester":"ALICE","sequence":9223372036854775808_u64}),
+    ] {
+        let mut invalid = body.clone();
+        invalid["boundary"] = boundary;
+        reject(&invalid.to_string(), "malformed");
+    }
+    for (field, reason) in [
+        ("generation", "generation_missing"),
+        ("cursor_version", "malformed"),
+        ("summary_schema_version", "malformed"),
+        ("high_water", "malformed"),
+    ] {
+        let mut missing = body.clone();
+        missing.as_object_mut().unwrap().remove(field);
+        reject(&missing.to_string(), reason);
+    }
+    for (field, reason) in [
+        ("high_water", "malformed"),
+        ("cursor_version", "unsupported_version"),
+        ("summary_schema_version", "unsupported_version"),
+    ] {
+        let mut invalid = body.clone();
+        invalid[field] = json!(2);
+        reject(&invalid.to_string(), reason);
+    }
+}
