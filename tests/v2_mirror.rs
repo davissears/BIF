@@ -441,6 +441,31 @@ fn identity_and_checkpoint_drift_is_discarded_under_a_current_attempt() {
     }
 }
 
+/// Two fresh rebuilds send the same first request, so only the staging identity
+/// tells a page of the replaced one apart.
+#[test]
+fn scan_page_for_a_replaced_staging_baseline_is_discarded() {
+    let mirror = MirrorFile::new();
+    let mut writer = mirror.writer();
+    bootstrap(&mut writer, vec![item(A, "published", 1)], "c1");
+    writer.begin_bootstrap().unwrap();
+    let pending = writer.begin_request(limit(100)).unwrap();
+    expect_scan(&pending, None);
+    execute(
+        &mirror.path,
+        "UPDATE baselines SET baseline_id = 'ffffffffffffffffffffffffffffffff'
+         WHERE slot = 'staging'",
+    );
+    let before = dump(&mirror.path);
+    let page = scan(vec![item(B, "late", 1)], None, "s2");
+    assert_eq!(
+        writer.accept(&pending, SourcePage::Scan(page)).unwrap(),
+        Acceptance::Discarded
+    );
+    assert!(!writer.abandon(&pending).unwrap());
+    assert_eq!(dump(&mirror.path), before);
+}
+
 #[test]
 fn duplicate_no_change_response_is_discarded() {
     let mirror = MirrorFile::new();
