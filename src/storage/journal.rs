@@ -11,7 +11,7 @@ use rusqlite::{Connection, Transaction, params};
 
 use crate::application::{
     AuthorizationRequest, DecodedSyncCursor, InvalidCursor, InvalidCursorReason, PageSize,
-    SyncInputError, prepare_sync_cursor,
+    SyncBatch, SyncInputError, SyncPrefix, prepare_sync_cursor,
 };
 use crate::domain::ProjectId;
 
@@ -62,6 +62,7 @@ pub struct JournalChange {
 pub enum JournalError {
     Sqlite(rusqlite::Error),
     InvalidMetadata,
+    CorruptItem,
     StoreMismatch,
     GenerationMismatch,
     SyncDisabled,
@@ -74,6 +75,7 @@ impl fmt::Display for JournalError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sqlite(error) => write!(formatter, "SQLite journal error: {error}"),
+            Self::CorruptItem => formatter.write_str("missing or inconsistent journal item"),
             Self::InvalidMetadata => formatter.write_str("missing or malformed journal metadata"),
             Self::StoreMismatch => formatter.write_str("journal store identity changed"),
             Self::GenerationMismatch => formatter.write_str("journal generation changed"),
@@ -492,6 +494,80 @@ pub(super) fn begin_selected_sync_window<'a>(
     };
     let selected = SelectedJournalWindow::from_matches(window, matches, limit);
     Ok((snapshot, selected))
+}
+
+/// Select and validate all replacements before releasing the read snapshot.
+pub fn hydrate_sync_window(
+    connection: &Connection,
+    authorization: &AuthorizationRequest<'_>,
+    project: &ProjectId,
+    token: &str,
+    request_limit: PageSize,
+    journal_limit: PageSize,
+) -> Result<SyncBatch, SyncCursorError> {
+    let (snapshot, selected) = begin_selected_sync_window(
+        connection,
+        authorization,
+        project,
+        token,
+        request_limit,
+        journal_limit,
+    )?;
+    let mut current = super::projection_reads::sync_summaries(
+        &snapshot.snapshot,
+        selected
+            .coalesced
+            .iter()
+            .map(|change| change.item_id.as_str()),
+    )
+    .map_err(|error| match error {
+        super::ItemStorageError::Sqlite(error) => JournalError::Sqlite(error),
+        super::ItemStorageError::InvalidPersistedData { .. } => JournalError::CorruptItem,
+    })?;
+    let mut summaries = Vec::with_capacity(current.len());
+    let mut revisions = HashMap::new();
+    let mut prefixes = Vec::with_capacity(selected.consumed.len());
+    for change in &selected.consumed {
+        let id = change.item_id.as_str();
+        if let Some(summary) = current.remove(id) {
+            if summary.id.project() != project {
+                return Err(JournalError::CorruptItem.into());
+            }
+            revisions.insert(id, summary.revision.get());
+            summaries.push(summary);
+        }
+        let revision = revisions.get(id).ok_or(JournalError::CorruptItem)?;
+        if change.project_id != project.as_str()
+            || change.item_revision <= 0
+            || *revision < change.item_revision as u64
+        {
+            return Err(JournalError::CorruptItem.into());
+        }
+        prefixes.push(SyncPrefix {
+            through: change.change_seq,
+            distinct: summaries.len(),
+        });
+    }
+    // Only the full selection can cover trailing gaps or other projects.
+    if let Some(last) = prefixes.last_mut() {
+        last.through = selected.through;
+    } else {
+        prefixes.push(SyncPrefix {
+            through: selected.through,
+            distinct: 0,
+        });
+    }
+    let batch = SyncBatch {
+        store_id: snapshot.store_id().to_owned(),
+        generation: snapshot.metadata().generation.as_str().to_owned(),
+        project: project.clone(),
+        source_checkpoint: token.to_owned(),
+        high_water: selected.window.high_water,
+        summaries,
+        prefixes,
+    };
+    snapshot.finish()?;
+    Ok(batch)
 }
 
 #[cfg(test)]
