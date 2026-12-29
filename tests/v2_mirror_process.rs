@@ -381,6 +381,9 @@ fn kill_child_at(path: &Path, scenario: &str, point: &str, observe: impl FnOnce(
         .expect("child must reach its control point");
     assert_eq!(reached, point);
     observe();
+    // `wait` closes the child's stdin, which would wake `block` and let the child
+    // commit before SIGKILL finishes. Hold it open until the child is reaped.
+    let _stdin = child.0.stdin.take();
     child.0.kill().unwrap();
     assert!(!child.0.wait().unwrap().success());
     let lines = output.join().unwrap();
