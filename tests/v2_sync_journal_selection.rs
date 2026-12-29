@@ -89,11 +89,19 @@ fn sparse() -> (Fixture, Connection) {
  INSERT INTO change_journal(operation_id,item_id,project_id,item_revision)
  SELECT operation_id,o.item_id,i.project_id,o.item_revision FROM operations o JOIN items i USING(item_id)
  WHERE operation_id LIKE 'op-%' ORDER BY o.item_revision;
- UPDATE journal_metadata SET sync_enabled=1,bootstrap_required=0;").unwrap();
+ UPDATE items SET revision = (SELECT MAX(item_revision) FROM operations WHERE operations.item_id = items.item_id)
+ WHERE item_id IN (SELECT item_id FROM operations WHERE operation_id LIKE 'op-%');").unwrap();
+    let generation = JournalSnapshot::begin(&db)
+        .unwrap()
+        .metadata()
+        .generation
+        .clone();
+    maintenance::activate(&fixture.store, &generation).unwrap();
     (fixture, db)
 }
 
 thread_local! {
+ static RANGE_RUNS:Cell<usize>=const {Cell::new(0)};
  static ROWS:Cell<usize>=const {Cell::new(0)};
  static STEPS:Cell<i64>=const {Cell::new(0)};
 }
@@ -104,6 +112,9 @@ fn trace(event: TraceEvent<'_>) {
             ROWS.set(ROWS.get() + 1)
         }
         TraceEvent::Profile(stmt, _) => {
+            if stmt.sql() == JOURNAL_RANGE_SQL {
+                RANGE_RUNS.set(RANGE_RUNS.get() + 1);
+            }
             STEPS.set(STEPS.get() + i64::from(stmt.get_status(StatementStatus::VmStep)))
         }
         _ => {}
@@ -161,6 +172,27 @@ fn limits_apply_before_coalescing_and_only_one_matching_sentinel_is_read() {
 }
 
 #[test]
+fn full_noise_page_reads_a_sentinel_only_when_more_changes_exist() {
+    let (_fixture, db) = sparse();
+    let project = ProjectId::new("noise").unwrap();
+    for (c, rows, through, complete) in [(8, 101, 108, false), (9900, 100, 10000, true)] {
+        let cursor = token(&db, &project, c, None);
+        ROWS.set(0);
+        db.trace_v2(TraceEventCodes::all(), Some(trace));
+        let page = select(&db, &project, &cursor, 100, 100);
+        db.trace_v2(TraceEventCodes::empty(), None);
+        assert_eq!(ROWS.get(), rows);
+        assert!(
+            page.consumed
+                .iter()
+                .map(|change| change.change_seq)
+                .eq(c + 1..=through)
+        );
+        assert_eq!((page.through, page.complete), (through, complete));
+    }
+}
+
+#[test]
 fn unrelated_tail_and_empty_window_complete_without_scanning_history() {
     let (_fixture, db) = sparse();
     let project = ProjectId::new("bif").unwrap();
@@ -176,7 +208,10 @@ fn unrelated_tail_and_empty_window_complete_without_scanning_history() {
             .any(|s| s.contains("SEARCH") && s.contains("idx_change_journal_project_seq")),
         "{plan:?}"
     );
+    println!("range plan={plan:?}");
     for c in [8, 10000] {
+        RANGE_RUNS.set(0);
+        ROWS.set(0);
         let cursor = token(&db, &project, c, None);
         // Cached statements retain cumulative SQLite status counters.
         db.flush_prepared_statement_cache();
@@ -186,7 +221,13 @@ fn unrelated_tail_and_empty_window_complete_without_scanning_history() {
         db.trace_v2(TraceEventCodes::empty(), None);
         assert_eq!((page.complete, page.through), (true, 10000));
         assert!(page.consumed.is_empty() && page.coalesced.is_empty());
-        println!("C={c} selector VM steps={} plan={plan:?}", STEPS.get());
+        assert_eq!(ROWS.get(), 0);
+        assert_eq!(RANGE_RUNS.get(), usize::from(c < 10000));
+        println!(
+            "C={c} range runs={} selector VM steps={}",
+            RANGE_RUNS.get(),
+            STEPS.get()
+        );
         assert!((1..1000).contains(&STEPS.get()));
     }
 }
@@ -245,5 +286,18 @@ fn denied_before_decoding_or_storage() {
             limit
         ),
         Err(SyncCursorError::Unauthorized)
+    ));
+}
+
+#[test]
+fn disabled_store_rejects_a_valid_checkpoint() {
+    let fixture = Fixture::new();
+    let db = storage::open(&fixture.store).unwrap();
+    let project = ProjectId::new("bif").unwrap();
+    let cursor = token(&db, &project, 0, None);
+    let limit = PageSize::new(1).unwrap();
+    assert!(matches!(
+        select_sync_window(&db, &authorization(), &project, &cursor, limit, limit),
+        Err(SyncCursorError::SyncDisabled)
     ));
 }
