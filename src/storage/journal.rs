@@ -388,3 +388,47 @@ pub fn resolve_sync_cursor(
     snapshot.finish()?;
     Ok(window)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::PageSize;
+
+    #[test]
+    fn gapped_matches_advance_to_last_consumed_then_high_water() {
+        let change = |change_seq| JournalChange {
+            change_seq,
+            operation_id: format!("op-{change_seq}"),
+            item_id: format!("item-{change_seq}"),
+            project_id: "project".into(),
+            item_revision: 1,
+        };
+        let window = SyncWindow {
+            covered_through: 0,
+            high_water: 20,
+        };
+        let limit = PageSize::new(2).unwrap();
+        let first = SelectedJournalWindow::from_matches(
+            window,
+            vec![change(2), change(7), change(15)],
+            limit,
+        );
+        assert_eq!(first.consumed, [change(2), change(7)]);
+        assert_eq!(first.coalesced, first.consumed);
+        assert_eq!(first.through, 7);
+        assert!(!first.complete);
+
+        let last = SelectedJournalWindow::from_matches(
+            SyncWindow {
+                covered_through: first.through,
+                ..window
+            },
+            vec![change(15)],
+            limit,
+        );
+        assert_eq!(last.consumed, [change(15)]);
+        assert_eq!(last.coalesced, last.consumed);
+        assert_eq!(last.through, 20);
+        assert!(last.complete);
+    }
+}
