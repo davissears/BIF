@@ -409,6 +409,18 @@ fn missing_tables_are_corrupt_not_a_general_sqlite_error() {
 }
 
 #[test]
+fn missing_column_is_corrupt_not_a_general_sqlite_error() {
+    let mirror = MirrorFile::new();
+    bootstrap(&mut mirror.writer(), vec![item(A, "a", 1)], "c1");
+    execute(
+        &mirror.path,
+        "ALTER TABLE records RENAME COLUMN title TO lost",
+    );
+    let result = read(&mirror.path);
+    assert!(matches!(result, Err(MirrorError::Corrupt(_))), "{result:?}");
+}
+
+#[test]
 fn failed_checkpoint_update_rolls_back_all_records() {
     let mirror = MirrorFile::new();
     let mut writer = mirror.writer();
