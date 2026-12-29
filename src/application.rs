@@ -12,6 +12,7 @@ use crate::domain::{
 
 mod conditional_reads;
 mod cursors;
+pub(crate) use cursors::DecodedSyncCursor;
 mod projections;
 pub mod read_semantics;
 mod reads;
@@ -19,7 +20,7 @@ mod reads;
 pub use conditional_reads::*;
 pub use cursors::{
     CursorContext, CursorEncodeError, DecodedCursor, InvalidCursor, InvalidCursorReason,
-    MAX_CURSOR_BYTES,
+    MAX_CURSOR_BYTES, SyncCursorContext,
 };
 pub use projections::{ItemAudit, ItemSummary, ItemWork};
 pub use reads::*;
