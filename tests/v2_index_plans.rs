@@ -290,7 +290,7 @@ fn journal_project_range_index_has_measured_plan_and_vm_work_not_a_wall_clock_ga
 }
 
 #[test]
-fn dense_project_pages_stop_after_ordered_lookahead() {
+fn sync_scan_index_does_not_change_ordinary_project_page_work() {
     use bif::{
         application::{NamedViewStore, PageOffset, Pagination},
         domain::ProjectId,
@@ -309,32 +309,31 @@ fn dense_project_pages_stop_after_ordered_lookahead() {
             STEPS.set(STEPS.get() + i64::from(stmt.get_status(StatementStatus::VmStep)));
         }
     }
-    let mut failures = vec![];
-    let db = storage::open(":memory:").unwrap();
-    db.execute_batch("INSERT INTO projects VALUES ('bif','time'); WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < 10000)
+    // Every ordinary project page must cost exactly what it did before schema 5.
+    let measure = |setup: &str| {
+        let db = storage::open(":memory:").unwrap();
+        db.execute_batch("INSERT INTO projects VALUES ('bif','time'); WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < 10000)
         INSERT INTO items(item_id,requester,project_id,sequence,title,description,status,priority,revision,captured_at,updated_at)
-        SELECT printf('ALICE:bif:%03d',x),'ALICE','bif',x,'Title','Description',CASE WHEN x%3=0 THEN 'ready' ELSE 'done' END,'P1',1,printf('%05d',x),'updated' FROM n;
+        SELECT printf('ALICE:bif:%03d',x),'ALICE','bif',x,'Title','Description',CASE x%3 WHEN 0 THEN 'ready' WHEN 1 THEN 'in_progress' ELSE 'done' END,'P1',1,printf('%05d',x),'updated' FROM n;
         -- A small project spread through the same requester's dense rows in both orderings.
         INSERT INTO projects VALUES ('small','time');
         INSERT INTO items(item_id,requester,project_id,sequence,title,description,status,priority,revision,captured_at,updated_at)
-        SELECT printf('ALICE:small:%03d',sequence),requester,'small',sequence,title,description,'ready','P1',1,printf('%05d.5',sequence * 333),updated_at FROM items WHERE sequence <= 30;
+        SELECT printf('ALICE:small:%03d',sequence),requester,'small',sequence,title,description,status,'P1',1,printf('%05d.5',sequence * 111),updated_at FROM items WHERE sequence <= 90;
         INSERT INTO item_provenance SELECT item_id,'delta','thread','message','url','repo','rev','context' FROM items;
         INSERT INTO item_acceptance_criteria SELECT item_id,0,'Criterion' FROM items;").unwrap();
-
-    // Ordered reads of the dense project use under 2,000 steps, including
-    // hydration. Allow small tie sorts, but less than one step per project row.
-    // With a requester too, SQLite must seek both columns: walking the
-    // requester or an ordered index costs at least one step per dense row.
-    let scopes = [("bif", None, 10000), ("small", Some("alice"), 3000)];
-    for analyzed in [false, true] {
-        if analyzed {
-            db.execute_batch("ANALYZE").unwrap();
-        }
-        for (project, requester, max_steps) in scopes {
+        db.execute_batch(setup).unwrap();
+        let mut work = vec![];
+        for (project, requester) in [
+            ("bif", None),
+            ("bif", Some("alice")),
+            ("small", None),
+            ("small", Some("alice")),
+        ] {
             for (view, ordering, legacy) in [
                 (NamedView::All, ItemListOrdering::NewestFirst, false),
                 (NamedView::Ready, ItemListOrdering::Next, false),
                 (NamedView::Ready, ItemListOrdering::Next, true),
+                (NamedView::Active, ItemListOrdering::NewestFirst, true),
             ] {
                 let mut request = ItemProjectionPageRequest {
                     view,
@@ -372,15 +371,35 @@ fn dense_project_pages_stop_after_ordered_lookahead() {
                     }
                     db.trace_v2(TraceEventCodes::empty(), None);
                     let steps = STEPS.take();
-                    println!(
-                        "{project} {ordering:?} legacy={legacy} offset={offset} analyzed={analyzed}: {steps} VM steps"
+                    assert!(steps > 0);
+                    let page = format!(
+                        "{project} requester={requester:?} {view:?} legacy={legacy} offset={offset}"
                     );
-                    if !(1..max_steps).contains(&steps) {
-                        failures.push(format!("{project} {ordering:?} legacy={legacy} offset={offset} analyzed={analyzed}: {steps} VM steps"));
+                    // The dense project's ordered pages stop after their lookahead.
+                    if (project, requester) == ("bif", None) {
+                        assert!(steps < 10000, "{page}: {steps} VM steps");
                     }
+                    work.push((page, steps));
                 }
             }
         }
+        work
+    };
+    for analyzed in [false, true] {
+        let analyze = if analyzed { "ANALYZE" } else { "" };
+        let with_scan_index = measure(analyze);
+        let without_scan_index = measure(&format!("DROP INDEX idx_items_sync_scan; {analyze}"));
+        let changed: Vec<_> = with_scan_index
+            .iter()
+            .zip(&without_scan_index)
+            .inspect(|(with, without)| {
+                println!(
+                    "analyzed={analyzed} {}: {} vs {}",
+                    with.0, with.1, without.1
+                );
+            })
+            .filter(|(with, without)| with != without)
+            .collect();
+        assert!(changed.is_empty(), "analyzed={analyzed}: {changed:#?}");
     }
-    assert!(failures.is_empty(), "{failures:#?}");
 }

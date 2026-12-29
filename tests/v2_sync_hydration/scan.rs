@@ -213,6 +213,28 @@ fn profile(event: TraceEvent<'_>) {
     }
 }
 
+// One page with its production statement's VM steps and plan.
+fn profiled(db: &Connection, p: &ProjectId, c: Option<&str>, n: usize) -> (Value, i32, String) {
+    // SQLite retains VM counters across cached statement executions.
+    db.flush_prepared_statement_cache();
+    db.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(profile));
+    let (result, _) = page(db, p, c, n, MAXIMUM_RESPONSE_BYTES);
+    db.trace_v2(TraceEventCodes::empty(), None);
+    let captured = QUERY.take();
+    let [(sql, steps)] = captured.as_slice() else {
+        panic!("{captured:?}")
+    };
+    let plan = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join(" ");
+    (result, *steps, plan)
+}
+
 #[test]
 fn numeric_scan_seeks_within_dense_requester_before_and_after_analyze() {
     let (_fixture, db, p) = store();
@@ -240,31 +262,40 @@ fn numeric_scan_seeks_within_dense_requester_before_and_after_analyze() {
             db.execute_batch("ANALYZE").unwrap();
         }
         for (cursor, expected) in [(None, A), (Some(deep), "ALICE:bif:10000")] {
-            db.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(profile));
-            let (result, _) = page(&db, &p, cursor, 10, MAXIMUM_RESPONSE_BYTES);
-            db.trace_v2(TraceEventCodes::empty(), None);
+            let (result, steps, plan) = profiled(&db, &p, cursor, 10);
             assert_eq!(ids(&result)[0], expected);
-            let captured = QUERY.take();
-            let [(sql, steps)] = captured.as_slice() else {
-                panic!("{captured:?}")
-            };
-            let plan = db
-                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-                .unwrap()
-                .query_map([], |row| row.get::<_, String>(3))
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
-                .join(" ");
             eprintln!("analyzed={analyzed} start={expected} steps={steps} {plan}");
             assert!(
                 plan.contains("idx_items_sync_scan") && !plan.contains("TEMP B-TREE"),
                 "{plan}"
             );
             // A 10-row seek should stay well below even one step per skipped row.
-            assert!((1..5000).contains(steps), "{steps} {sql}");
+            assert!((1..5000).contains(&steps), "{steps} {plan}");
         }
     }
+}
+
+#[test]
+fn first_page_ignores_requesters_added_after_sampled_statistics() {
+    let (_fixture, db, p) = store();
+    db.execute_batch("INSERT INTO projects VALUES('noise','now');
+        WITH RECURSIVE seq(n) AS (VALUES(3) UNION ALL SELECT n+1 FROM seq WHERE n<40)
+        INSERT INTO items(item_id,requester,project_id,sequence,title,status,revision,captured_at,updated_at)
+        SELECT printf('ALICE:bif:%03d',n),'ALICE','bif',n,'title','ready',1,'now','now' FROM seq;
+        PRAGMA analysis_limit=100; ANALYZE;").unwrap();
+    let (before, small, _) = profiled(&db, &p, None, 100);
+    assert_eq!(ids(&before).len(), 40);
+    db.execute_batch("WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<1000)
+        INSERT INTO items(item_id,requester,project_id,sequence,title,status,revision,captured_at,updated_at)
+        SELECT printf('R%04d:noise:001',n),printf('R%04d',n),'noise',1,'title','ready',1,'now','now' FROM seq;").unwrap();
+    let (after, grown, plan) = profiled(&db, &p, None, 100);
+    eprintln!("sampled statistics: {small} -> {grown} steps {plan}");
+    assert_eq!(after["items"], before["items"]);
+    // Less than one step per requester that has no items in this project.
+    assert!(
+        plan.contains("idx_items_sync_scan") && grown < 1000,
+        "{small} -> {grown} steps {plan}"
+    );
 }
 
 // Compare with an ordinary page. Each extra ASCII project byte adds two

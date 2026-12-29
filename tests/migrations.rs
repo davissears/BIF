@@ -662,5 +662,13 @@ fn populated_v4_upgrade_adds_scan_index_without_resetting_active_store() {
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(columns, ["project_id", "requester", "sequence"]);
+        let sql: String = db
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='idx_items_sync_scan'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(sql.ends_with("WHERE sequence > 0"), "{sql}");
     }
 }
