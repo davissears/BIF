@@ -78,13 +78,13 @@ only for a query that states the predicate, which only the sync scan does, so
 ordinary reads still choose among their schema 4 indexes. BIF never runs
 `ANALYZE`, and offline maintenance rejects a store that contains the
 statistics tables it creates. If an operator has run it, drop `sqlite_stat1`
-(and `sqlite_stat4`, if present) after upgrading; statistics from before the
-upgrade can also make SQLite choose a slower index for ordinary reads. The
-scan names the index explicitly and fails if it is missing. Allow disk space
-and time to build the index. Compare the original migration rows, store ID,
-generation, F, H, activation flags, items and retained journal before and
-after opening. They must remain unchanged. Verify the index column order and
-predicate, and repeat the open.
+(and `sqlite_stat4`, if present) within the maintenance window, before the
+pre-upgrade backup; statistics from before the upgrade can also make SQLite
+choose a slower index for ordinary reads. The scan names the index explicitly
+and fails if it is missing. Allow disk space and time to build the index.
+Compare the original migration rows, store ID, generation, F, H, activation
+flags, items and retained journal before and after opening. They must remain
+unchanged. Verify the index column order and predicate, and repeat the open.
 
 This candidate requires schema 5 for offline backup, restore, activation and
 pruning. Maintenance never upgrades a store. Keep the schema-4 backup for
